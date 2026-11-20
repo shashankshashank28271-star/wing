@@ -1,15 +1,14 @@
-import asyncio
+﻿import asyncio
 import collections
 import io
-import os
 import re
 import time
 import wave
 import edge_tts
+import httpx
 import numpy as np
 import pygame
 import sounddevice as sd
-import httpx
 from config import settings
 from core.security import SecurityManager
 from modules.ai_engine import AIEngine
@@ -22,37 +21,55 @@ from modules.web_intelligence import WebIntelligence
 
 SAMPLE_RATE = 16000
 BLOCK_SIZE = 512
-PRE_ROLL_BLOCKS = 12  # ~0.38s buffer before speech starts so "Hey" is never clipped
+PRE_ROLL_BLOCKS = 15  # ~0.48s pre-speech buffer so "Hey" is never clipped
+
 WAKE_REGEX = re.compile(
-    r"\b(?:hey|hay|hi|he|ok|okay)?\s*(?:wing|win|ving|ring|wink|whim|weing)\b",
+    r"\b(?:hey|hay|hi|he|a|ok|okay)?\s*(?:wing|win|ving|ring|wink|whim|weing|bing)\b",
     re.IGNORECASE,
 )
+
 WHISPER_PROMPT = (
-    "Hey Wing, Sir. Indian English, Hinglish, and Kanglish voice commands: "
-    "kya haal hai, aaj ka weather batao, system status heli, YouTube open maadi, "
-    "calculator kholo, macha, bro, Bengaluru, Jarvis."
+    "Hey Wing, Sir. Accurate Indian English, Hinglish, and Kanglish transcription: "
+    "what is the time, system status, battery level, open YouTube, open Chrome, "
+    "aaj ka weather batao, kya haal hai, calculator kholo, news batao, "
+    "yenu samachara, YouTube open maadi, time yestu, Bengaluru, macha, bro."
 )
 
 
-def calibrate_noise_floor(seconds: float = 1.0) -> float:
-    """Measure ambient room/fan noise on startup and set an adaptive speech threshold."""
+def highpass_filter(pcm: np.ndarray, cutoff_hz: float = 120.0) -> np.ndarray:
+    """Remove low-frequency laptop fan and AC hum below 120 Hz."""
+    if pcm.size < 4:
+        return pcm
+    rc = 1.0 / (2.0 * np.pi * cutoff_hz)
+    dt = 1.0 / SAMPLE_RATE
+    alpha = rc / (rc + dt)
+    out = np.empty_like(pcm)
+    out[0] = pcm[0]
+    for i in range(1, len(pcm)):
+        out[i] = alpha * (out[i - 1] + pcm[i] - pcm[i - 1])
+    return out
+
+
+def calibrate_noise_floor(seconds: float = 1.2) -> float:
+    """Measure ambient room/fan noise on startup after high-pass filtering."""
     samples: list[float] = []
     blocks = max(1, int((SAMPLE_RATE * seconds) / BLOCK_SIZE))
     with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=BLOCK_SIZE) as stream:
         for _ in range(blocks):
             data, _ = stream.read(BLOCK_SIZE)
-            samples.append(float(np.sqrt(np.mean(np.square(data)))))
-    ambient = float(np.percentile(samples, 85)) if samples else 0.01
-    return max(0.012, min(0.06, ambient * 2.4))
+            clean = highpass_filter(data[:, 0])
+            samples.append(float(np.sqrt(np.mean(np.square(clean)))))
+    ambient = float(np.percentile(samples, 85)) if samples else 0.008
+    return max(0.010, min(0.055, ambient * 2.5))
 
 
 def record_until_silence(
     threshold: float,
-    max_seconds: float = 11.0,
-    silence_timeout: float = 1.25,
-    wait_timeout: float = 5.0,
+    max_seconds: float = 12.0,
+    silence_timeout: float = 1.35,
+    wait_timeout: float = 6.0,
 ) -> bytes:
-    """Capture 16kHz mono WAV with a pre-speech ring buffer so initial syllables are preserved."""
+    """Capture 16kHz mono WAV with pre-roll buffer and fan-noise filtering."""
     pre_roll: collections.deque[np.ndarray] = collections.deque(maxlen=PRE_ROLL_BLOCKS)
     frames: list[np.ndarray] = []
     started = False
@@ -62,11 +79,12 @@ def record_until_silence(
     with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=BLOCK_SIZE) as stream:
         while True:
             data, _ = stream.read(BLOCK_SIZE)
-            rms = float(np.sqrt(np.mean(np.square(data))))
+            mono = highpass_filter(data[:, 0])
+            rms = float(np.sqrt(np.mean(np.square(mono))))
             now = time.time()
 
             if not started:
-                pre_roll.append(data.copy())
+                pre_roll.append(mono.copy())
                 if rms > threshold:
                     started = True
                     last_voice = now
@@ -74,7 +92,7 @@ def record_until_silence(
                 elif (now - start_time) > wait_timeout:
                     return b""
             else:
-                frames.append(data.copy())
+                frames.append(mono.copy())
                 if rms > (threshold * 0.85):
                     last_voice = now
                 if (now - last_voice) > silence_timeout:
@@ -83,13 +101,13 @@ def record_until_silence(
             if (now - start_time) > max_seconds:
                 break
 
-    if len(frames) < 8:
+    if len(frames) < 10:
         return b""
 
     pcm = np.concatenate(frames, axis=0)
     peak = float(np.max(np.abs(pcm)))
-    if peak > 0.01:
-        pcm = np.clip(pcm * (0.85 / peak), -1.0, 1.0)
+    if peak > 0.008:
+        pcm = np.clip(pcm * (0.88 / peak), -1.0, 1.0)
     pcm_int16 = (pcm * 32767).astype(np.int16)
 
     buf = io.BytesIO()
@@ -102,18 +120,18 @@ def record_until_silence(
 
 
 async def transcribe_trilingual(client: httpx.AsyncClient, wav_bytes: bytes) -> str:
-    """Transcribe WAV audio with Groq Whisper tuned for Indian English, Hinglish, and Kanglish."""
+    """Transcribe WAV audio with Groq whisper-large-v3 tuned for English, Hinglish, and Kanglish."""
     resp = await client.post(
         "https://api.groq.com/openai/v1/audio/transcriptions",
         files={"file": ("speech.wav", wav_bytes, "audio/wav")},
         data={
-            "model": "whisper-large-v3-turbo",
+            "model": "whisper-large-v3",
             "prompt": WHISPER_PROMPT,
             "temperature": "0.0",
         },
     )
     if resp.status_code != 200:
-        print(f"[STT API Error {resp.status_code}] {resp.text[:160]}")
+        print(f"[STT Error {resp.status_code}] {resp.text[:160]}")
         return ""
     text = (resp.json().get("text") or "").strip()
     if text.lower().strip(".!?, ") in ("", "you", "thank you", "thanks for watching", "bye", "subtitles by"):
@@ -149,7 +167,10 @@ async def speak_aloud(text: str, language: str = "english") -> None:
 
 
 async def jarvis_loop() -> None:
-    groq_client = httpx.AsyncClient(timeout=30.0, headers={"Authorization": f"Bearer {settings.groq_api_key}"})
+    groq_client = httpx.AsyncClient(
+        timeout=30.0,
+        headers={"Authorization": f"Bearer {settings.groq_api_key}"},
+    )
     memory = MemoryManager()
     security = SecurityManager(audit_callback=memory.add_audit_log)
     monitor = SystemMonitor()
@@ -159,13 +180,13 @@ async def jarvis_loop() -> None:
     auto = ComputerAutomation(security)
     brain = AIEngine(memory, monitor, web, files, prod, auto)
 
-    threshold = await asyncio.to_thread(calibrate_noise_floor, 1.0)
-    print(f"WING HEADLESS JARVIS ONLINE (Noise threshold: {threshold:.4f}) â€” Listening for 'Hey Wing'...")
-    await speak_aloud("All systems calibrated and online, Sir. Listening for Hey Wing.", "english")
+    threshold = await asyncio.to_thread(calibrate_noise_floor, 1.2)
+    print(f"WING HEADLESS JARVIS ONLINE (Noise threshold: {threshold:.4f}) — Listening for 'Hey Wing'...")
+    await speak_aloud("Voice calibration complete, Sir. Listening for Hey Wing.", "english")
 
     while True:
         try:
-            wav_bytes = await asyncio.to_thread(record_until_silence, threshold, 10.0, 1.2, 5.0)
+            wav_bytes = await asyncio.to_thread(record_until_silence, threshold, 12.0, 1.3, 6.0)
             if not wav_bytes:
                 await asyncio.sleep(0.04)
                 continue
@@ -182,7 +203,7 @@ async def jarvis_loop() -> None:
             command = WAKE_REGEX.sub("", heard, count=1).strip(" ,.!?;:-")
             if not command:
                 await speak_aloud("Yes Sir?", "english")
-                follow_wav = await asyncio.to_thread(record_until_silence, threshold, 12.0, 1.4, 6.0)
+                follow_wav = await asyncio.to_thread(record_until_silence, threshold, 12.0, 1.5, 6.0)
                 if follow_wav:
                     command = await transcribe_trilingual(groq_client, follow_wav)
 
