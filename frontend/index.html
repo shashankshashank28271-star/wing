@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WING // Command Center</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="hud-grid">
+    <header class="glass-panel top-bar">
+      <div class="brand">
+        <span class="pulse-dot"></span>
+        <h1>WING <span class="tag">OS-CORE</span></h1>
+      </div>
+      <div class="status-pills">
+        <div class="pill">
+          MODE:
+          <select id="mode-select" class="hud-select compact">
+            <option value="auto">AUTO (GROQ + OLLAMA)</option>
+            <option value="online">ONLINE (GROQ)</option>
+            <option value="offline">OFFLINE (OLLAMA)</option>
+          </select>
+        </div>
+        <div class="pill" id="ai-status">BRAIN: <strong class="cyan">READY</strong></div>
+        <div class="pill" id="mic-status">MIC: <strong class="muted">STANDBY</strong></div>
+        <div class="pill" id="net-status">NET: <strong class="cyan">0.0 KB/s</strong></div>
+        <div class="pill" id="uptime-status">UPTIME: <strong>--</strong></div>
+      </div>
+    </header>
+
+    <aside class="left-col">
+      <section class="glass-panel">
+        <h2 class="panel-title">SYSTEM TELEMETRY</h2>
+        <div class="metric-row">
+          <div class="metric-label"><span>CPU LOAD</span><span id="cpu-val">0%</span></div>
+          <div class="bar-track"><div class="bar-fill" id="cpu-bar"></div></div>
+        </div>
+        <div class="metric-row">
+          <div class="metric-label"><span>MEMORY</span><span id="ram-val">0 / 0 GB</span></div>
+          <div class="bar-track"><div class="bar-fill" id="ram-bar"></div></div>
+        </div>
+        <div class="metric-row">
+          <div class="metric-label"><span>STORAGE</span><span id="disk-val">0%</span></div>
+          <div class="bar-track"><div class="bar-fill" id="disk-bar"></div></div>
+        </div>
+        <div class="sub-metrics">
+          <div>BATTERY: <strong id="batt-val">AC</strong></div>
+          <div>TEMP: <strong id="temp-val">N/A</strong></div>
+        </div>
+        <h3 class="sub-title">ACTIVE PROCESSES</h3>
+        <ul class="proc-list" id="proc-list"></ul>
+      </section>
+
+      <section class="glass-panel">
+        <h2 class="panel-title">QUICK ACTIONS</h2>
+        <div class="action-grid">
+          <button class="hud-btn" data-prompt="Run a full system status diagnostic and summarize performance.">Diagnostics</button>
+          <button class="hud-btn" data-prompt="Take a screenshot of my screen.">Screenshot</button>
+          <button class="hud-btn" data-prompt="Give me my productivity summary and pending tasks.">Briefing</button>
+          <button class="hud-btn" data-prompt="Open browser.">Launch Browser</button>
+          <button class="hud-btn" data-prompt="Search the web for today's top AI and technology headlines.">Tech News</button>
+          <button class="hud-btn" data-prompt="Set a focus timer for 25 minutes labeled Deep Work.">25m Focus</button>
+        </div>
+      </section>
+    </aside>
+
+    <main class="center-col">
+      <section class="glass-panel core-stage">
+        <canvas id="core-canvas" width="380" height="210"></canvas>
+        <div class="voice-console">
+          <button id="ptt-btn" class="mic-btn" title="Hold mouse button or Hold Spacebar while speaking">HOLD TO SPEAK</button><button id="mic-toggle" class="hud-btn">AUTO MIC: OFF</button>
+          <label class="toggle-label">
+            <input type="checkbox" id="continuous-toggle" checked />
+            <span>Continuous / Wake Word ("Hey Wing")</span>
+          </label>
+          <span class="tag">VOICE: JARVIS (MALE)</span>
+          <select id="lang-select" class="hud-select">
+            <option value="auto">LANG: EN + HINGLISH + KANGLISH</option>
+            <option value="english">LANG: ENGLISH</option>
+            <option value="hinglish">LANG: HINGLISH</option>
+            <option value="kanglish">LANG: KANGLISH</option>
+          </select>
+          <button id="interrupt-btn" class="hud-btn danger small">STOP AUDIO</button>
+        </div>
+        <div id="live-transcript" class="transcript-bar">Voice standby. Click Activate Voice or type below.</div>
+      </section>
+
+      <section class="glass-panel chat-panel">
+        <div id="chat-stream" class="chat-stream"></div>
+        <form id="chat-form" class="chat-input-row">
+          <label class="upload-btn" title="Upload PDF or Text Document">
+            + DOC
+            <input type="file" id="doc-upload" accept=".pdf,.txt,.md,.csv,.json,.py" hidden />
+          </label>
+          <input type="text" id="chat-input" placeholder="Speak or type in English or Hindi, Sir..." autocomplete="off" />
+          <button type="submit" class="hud-btn primary">EXECUTE</button>
+        </form>
+      </section>
+    </main>
+
+    <aside class="right-col">
+      <section class="glass-panel">
+        <h2 class="panel-title">PRODUCTIVITY & INTEL</h2>
+        <div class="tabs">
+          <button class="tab active" data-tab="tasks">TASKS</button>
+          <button class="tab" data-tab="docs">DOCS</button>
+          <button class="tab" data-tab="memory">MEMORY</button>
+        </div>
+        <div id="tab-tasks" class="tab-pane active">
+          <ul id="task-list" class="clean-list"></ul>
+        </div>
+        <div id="tab-docs" class="tab-pane">
+          <ul id="doc-list" class="clean-list"></ul>
+        </div>
+        <div id="tab-memory" class="tab-pane">
+          <ul id="mem-list" class="clean-list"></ul>
+        </div>
+      </section>
+
+      <section class="glass-panel log-panel">
+        <h2 class="panel-title">SECURITY & ACTIVITY LOG</h2>
+        <ul id="audit-list" class="audit-list"></ul>
+      </section>
+    </aside>
+  </div>
+
+  <div id="security-modal" class="modal-backdrop hidden">
+    <div class="glass-panel modal-box">
+      <div class="modal-badge">AUTHORIZATION REQUIRED</div>
+      <h3 id="modal-action">ACTION</h3>
+      <p id="modal-desc">Description</p>
+      <pre id="modal-params"></pre>
+      <div class="modal-actions">
+        <button id="deny-btn" class="hud-btn danger">DENY</button>
+        <button id="approve-btn" class="hud-btn primary">AUTHORIZE</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=14"></script>
+</body>
+</html>

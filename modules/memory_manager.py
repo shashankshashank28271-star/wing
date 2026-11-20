@@ -1,0 +1,87 @@
+﻿from datetime import datetime
+import os
+import sqlite3
+from typing import Any
+import httpx
+from config import settings
+
+
+class MemoryManager:
+    def __init__(self) -> None:
+        self.db_path = settings.db_path
+        self.sb_url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+        self.sb_key = os.getenv("SUPABASE_KEY", "").strip()
+        self.use_cloud = bool(self.sb_url and self.sb_key and not self.sb_url.startswith("PASTE_"))
+        self._init_db()
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "apikey": self.sb_key,
+            "Authorization": f"Bearer {self.sb_key}",
+            "Content-Type": "application/json",
+            "Prefer": "resolution=merge-duplicates",
+        }
+
+    def _init_db(self) -> None:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS memories (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)")
+            conn.execute("CREATE TABLE IF NOT EXISTS audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL)")
+            conn.commit()
+
+    def set_memory(self, key: str, value: str) -> None:
+        now = datetime.now().isoformat(timespec="seconds")
+        clean_key = key.strip().lower()
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO memories (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (clean_key, value.strip(), now),
+            )
+            conn.commit()
+        if self.use_cloud:
+            try:
+                httpx.post(
+                    f"{self.sb_url}/rest/v1/wing_memory",
+                    headers=self._headers(),
+                    json={"key": clean_key, "value": value.strip(), "updated_at": now},
+                    timeout=4.0,
+                )
+            except Exception:
+                pass
+
+    def get_all_memories(self) -> list[dict[str, str]]:
+        if self.use_cloud:
+            try:
+                r = httpx.get(
+                    f"{self.sb_url}/rest/v1/wing_memory?select=key,value,updated_at&order=updated_at.desc",
+                    headers=self._headers(),
+                    timeout=4.0,
+                )
+                if r.status_code == 200:
+                    return r.json()
+            except Exception:
+                pass
+        with sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute("SELECT key, value, updated_at FROM memories ORDER BY updated_at DESC").fetchall()
+        return [{"key": r[0], "value": r[1], "updated_at": r[2]} for r in rows]
+
+    def delete_memory(self, key: str) -> None:
+        clean_key = key.strip().lower()
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("DELETE FROM memories WHERE key = ?", (clean_key,))
+            conn.commit()
+        if self.use_cloud:
+            try:
+                httpx.delete(f"{self.sb_url}/rest/v1/wing_memory?key=eq.{clean_key}", headers=self._headers(), timeout=4.0)
+            except Exception:
+                pass
+
+    def add_audit_log(self, action: str, status: str, detail: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("INSERT INTO audit_logs (timestamp, action, status, detail) VALUES (?, ?, ?, ?)", (ts, action, status, detail))
+            conn.commit()
+
+    def get_recent_logs(self, limit: int = 25) -> list[dict[str, Any]]:
+        with sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute("SELECT timestamp, action, status, detail FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [{"timestamp": r[0], "action": r[1], "status": r[2], "detail": r[3]} for r in rows]
