@@ -428,7 +428,7 @@ def _transcribe_offline_sync(wav_bytes: bytes) -> str:
             segments, _ = model.transcribe(
                 audio,
                 beam_size=5,
-                vad_filter=True,
+                vad_filter=importlib.util.find_spec("onnxruntime") is not None,
                 condition_on_previous_text=False,
             )
             text = " ".join(segment.text.strip() for segment in segments).strip()
