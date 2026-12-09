@@ -1,6 +1,20 @@
+import io
+import wave
+
 import pytest
+import numpy as np
 from core.schemas import RiskLevel
 from core.security import SecurityManager
+import headless_wing
+from headless_wing import (
+    AmbientNoiseFloor,
+    StatefulHighPass,
+    WAKE_REGEX,
+    _encode_wav,
+    _pre_roll_sample_count,
+    highpass_filter,
+    transcribe_turn,
+)
 from modules.file_intelligence import FileIntelligence
 from modules.memory_manager import MemoryManager
 from modules.plugin_loader import load_all_plugins, run_plugin_tool
@@ -14,6 +28,63 @@ def test_system_telemetry():
     assert "cpu_percent" in data
     assert data["ram_total_gb"] > 0
     assert isinstance(data["top_processes"], list)
+
+
+def test_headless_voice_filter_wake_variants_and_preroll():
+    rate = 16000
+    time_axis = np.arange(rate, dtype=np.float32) / rate
+    hum = np.sin(2 * np.pi * 60 * time_axis)
+    voice = np.sin(2 * np.pi * 300 * time_axis)
+    filtered_hum = highpass_filter(hum, cutoff_hz=120, rate=rate)
+    filtered_voice = highpass_filter(voice, cutoff_hz=120, rate=rate)
+
+    assert np.sqrt(np.mean(filtered_hum**2)) < np.sqrt(np.mean(hum**2)) * 0.6
+    assert np.sqrt(np.mean(filtered_voice**2)) > np.sqrt(np.mean(voice**2)) * 0.8
+    assert _pre_roll_sample_count(rate) == round(0.45 * rate)
+    for phrase in ("Hey Wing", "hay wing", "HEY WIN", "hey ving", "wing"):
+        assert WAKE_REGEX.search(phrase)
+
+    stateful = StatefulHighPass(rate=rate)
+    split = rate // 2
+    chunked = np.concatenate((stateful.process(hum[:split]), stateful.process(hum[split:])))
+    assert np.allclose(chunked, highpass_filter(hum, rate=rate))
+
+
+def test_audio_wav_is_normalized_mono_16khz_pcm():
+    source = np.array([0.1, -0.25, 0.5, -0.75], dtype=np.float32)
+    encoded = _encode_wav(source, 16000)
+
+    with wave.open(io.BytesIO(encoded), "rb") as wav:
+        assert wav.getframerate() == 16000
+        assert wav.getnchannels() == 1
+        assert wav.getsampwidth() == 2
+        decoded = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
+    assert np.max(np.abs(decoded)) == round(0.9 * 32767)
+
+
+def test_noise_floor_adapts_to_quiet_ambient_changes():
+    floor = AmbientNoiseFloor(0.01)
+    original = floor.rms
+    floor.update(original * 1.2)
+    assert floor.rms > original
+
+
+@pytest.mark.asyncio
+async def test_groq_transcription_failure_switches_to_offline(monkeypatch):
+    monkeypatch.setattr(headless_wing.settings, "groq_api_key", "test-key")
+
+    async def failed_online(client, wav_bytes):
+        return ""
+
+    async def offline_result(wav_bytes):
+        return "offline transcript"
+
+    monkeypatch.setattr(headless_wing, "transcribe_trilingual", failed_online)
+    monkeypatch.setattr(headless_wing, "transcribe_offline", offline_result)
+
+    transcript, used_online = await transcribe_turn(object(), b"wav", online=True)
+    assert transcript == "offline transcript"
+    assert used_online is False
 
 
 def test_security_sandbox_and_allowlist():
