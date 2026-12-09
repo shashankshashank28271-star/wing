@@ -220,6 +220,41 @@ def test_whatsapp_contact_name_fuzzy_resolution(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
+    ("raw_name", "resolved"),
+    [
+        ("brve", "Brave"),
+        ("vscod", "VS Code"),
+        ("utube", "YouTube"),
+        ("bluetooth", "Bluetooth"),
+    ],
+)
+def test_universal_target_registry_resolves_aliases_and_typos(tmp_path, monkeypatch, raw_name, resolved):
+    monkeypatch.setattr(computer_automation.settings, "data_dir", tmp_path)
+
+    assert computer_automation.resolve_target_name(raw_name) == resolved
+    assert (tmp_path / "apps.json").exists()
+
+
+def test_target_registry_falls_back_to_start_menu_shortcuts(tmp_path, monkeypatch):
+    monkeypatch.setattr(computer_automation.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(
+        computer_automation,
+        "_start_menu_targets",
+        lambda: [
+            {
+                "name": "My Installed Editor",
+                "kind": "start_menu",
+                "path": "C:\\Start Menu\\My Installed Editor.lnk",
+                "window_title": "My Installed Editor",
+                "aliases": [],
+            }
+        ],
+    )
+
+    assert computer_automation.resolve_target_name("my installed editor") == "My Installed Editor"
+
+
+@pytest.mark.parametrize(
     "command",
     ["save contact Mira +91 98765 43210", "add whatsapp contact Mira +91 98765 43210"],
 )
@@ -371,11 +406,12 @@ async def test_whatsapp_does_not_send_when_another_window_is_foreground(
     )
     monkeypatch.setattr(computer_automation.time, "sleep", lambda delay: None)
     automation = computer_automation.ComputerAutomation(SimpleNamespace())
+    monkeypatch.setattr(automation, "verify_foreground_window", lambda expected_title, timeout=4.0: False)
 
     result = await automation.send_whatsapp_message("Yashas", "Hello")
 
     assert result.success is False
-    assert "not the active foreground window" in result.message
+    assert result.message == "Aborted: WhatsApp did not focus in time, Sir."
     assert ("press", "enter") not in events
     assert ("copy", "Hello") not in events
 
@@ -466,6 +502,35 @@ async def test_headless_routes_whatsapp_before_online_brain():
 
     assert sent == [("Yashas", "come minecraft")]
     assert (reply, language, used_online) == ("Message sent.", "english", False)
+
+
+@pytest.mark.asyncio
+async def test_headless_routes_browser_commands_before_online_brain():
+    class FakeBrain:
+        def _detect_turn_language(self, command):
+            return "english"
+
+        async def chat(self, command):
+            raise AssertionError("Browser commands must not be sent to the online brain.")
+
+    class FakeAutomation:
+        async def execute_command(self, command):
+            assert command == "open brave and search flask tutorial"
+            return ["open_application", "search_browser"], ActionResult(
+                success=True,
+                message="Opened Brave. Opened search results.",
+            )
+
+    result = await headless_wing._reply_to_command(
+        "open brave and search flask tutorial",
+        True,
+        FakeBrain(),
+        object(),
+        object(),
+        FakeAutomation(),
+    )
+
+    assert result == ("Opened Brave. Opened search results.", "english", False)
 
 
 @pytest.mark.asyncio
@@ -588,6 +653,49 @@ def test_main_whatsapp_routes_bypass_llm(monkeypatch, route):
         assert response.json()["audio_base64"] == "YXVkaW8="
 
 
+@pytest.mark.parametrize("route", ["/api/chat", "/api/phone/command"])
+@pytest.mark.parametrize("mode", ["auto", "online", "offline"])
+def test_main_routes_browser_commands_before_provider_selection(monkeypatch, tmp_path, route, mode):
+    from fastapi.testclient import TestClient
+    import main
+
+    calls = []
+
+    async def open_application(target):
+        calls.append(("app", target))
+        return ActionResult(success=True, message=f"Opened {target}.")
+
+    async def open_website(url, browser=None):
+        calls.append(("url", url, browser))
+        return ActionResult(success=True, message=f"Opened {url}.")
+
+    async def unexpected_provider_probe():
+        raise AssertionError("Browser commands must be routed before provider selection.")
+
+    async def fake_synthesize(text, language):
+        return SimpleNamespace(success=True, data={"audio_base64": "YXVkaW8="})
+
+    monkeypatch.setattr(main.settings, "data_dir", tmp_path)
+    (tmp_path / "phone_actions.json").write_text("[]", encoding="utf-8")
+    monkeypatch.setattr(main.settings, "ai_mode", mode)
+    monkeypatch.setattr(main.comp_auto, "open_application", open_application)
+    monkeypatch.setattr(main.comp_auto, "open_website", open_website)
+    monkeypatch.setattr(main.ai_eng, "is_wifi_online", unexpected_provider_probe)
+    monkeypatch.setattr(main.voice_eng, "synthesize", fake_synthesize)
+
+    with TestClient(main.app) as client:
+        response = client.post(route, json={"message": "open brave and search flask tutorial"})
+
+    assert response.status_code == 200
+    assert calls == [
+        ("app", "Brave"),
+        ("url", "https://www.google.com/search?q=flask+tutorial", "brave"),
+    ]
+    assert response.json()["reply"].startswith("Opened Brave. Opened https://www.google.com/search?")
+    if route == "/api/phone/command":
+        assert response.json()["audio_base64"] == "YXVkaW8="
+
+
 @pytest.mark.parametrize(
     ("command", "contact", "message"),
     [
@@ -681,6 +789,186 @@ def test_main_chat_sends_whatsapp_directly_in_all_modes(
         ("sleep", 0.3),
         ("press", "enter"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_url", "expected_browser", "expected_targets"),
+    [
+        (
+            "open brave and search flask tutorial",
+            "https://www.google.com/search?q=flask+tutorial",
+            "brave",
+            ["Brave", None],
+        ),
+        (
+            "open chrome then search playwright python",
+            "https://www.google.com/search?q=playwright+python",
+            "chrome",
+            ["Chrome", None],
+        ),
+        (
+            "search minecraft builds on youtube",
+            "https://www.youtube.com/results?search_query=minecraft+builds",
+            "chrome",
+            [None],
+        ),
+        (
+            "search pywinauto on github",
+            "https://github.com/search?q=pywinauto",
+            "chrome",
+            [None],
+        ),
+        (
+            "play lo-fi beats on youtube",
+            "https://www.youtube.com/results?search_query=lo-fi+beats",
+            "chrome",
+            [None],
+        ),
+        (
+            "open utube",
+            "https://www.youtube.com",
+            "chrome",
+            [None],
+        ),
+        (
+            "open youtube in brave",
+            "https://www.youtube.com",
+            "brave",
+            [None],
+        ),
+        (
+            "open youtube in chorme",
+            "https://www.youtube.com",
+            "chrome",
+            [None],
+        ),
+        (
+            "search lo-fi beats on utube",
+            "https://www.youtube.com/results?search_query=lo-fi+beats",
+            "chrome",
+            [None],
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_browser_commands_build_direct_urls_and_preserve_step_order(
+    monkeypatch,
+    tmp_path,
+    command,
+    expected_url,
+    expected_browser,
+    expected_targets,
+):
+    monkeypatch.setattr(computer_automation.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(computer_automation.settings, "preferred_browser", "chrome")
+    events = []
+    automation = computer_automation.ComputerAutomation(SimpleNamespace())
+
+    async def open_application(target):
+        events.append(("app", target))
+        return ActionResult(success=True, message=f"Opened {target}.")
+
+    async def open_website(url, browser=None):
+        events.append(("url", url, browser))
+        return ActionResult(success=True, message=f"Opened {url}.")
+
+    monkeypatch.setattr(automation, "open_application", open_application)
+    monkeypatch.setattr(automation, "open_website", open_website)
+
+    direct = await automation.execute_command(command)
+
+    assert direct is not None
+    _, result = direct
+    assert result.success is True
+    assert [event[1] for event in events if event[0] == "app"] == [
+        target for target in expected_targets if target is not None
+    ]
+    assert [event for event in events if event[0] == "url"] == [
+        ("url", expected_url, expected_browser)
+    ]
+    if expected_targets[0] is not None:
+        assert events[0] == ("app", expected_targets[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("browser", ["brave", "chrome"])
+async def test_open_website_uses_the_requested_browser_executable(monkeypatch, browser):
+    events = []
+
+    class FakeSecurity:
+        async def authorize(self, **kwargs):
+            return True
+
+    automation = computer_automation.ComputerAutomation(FakeSecurity())
+    monkeypatch.setattr(
+        computer_automation.subprocess,
+        "Popen",
+        lambda args, shell: events.append((args, shell)),
+    )
+    monkeypatch.setattr(automation, "verify_foreground_window", lambda expected_title, timeout=4.0: True)
+
+    result = await automation.open_website("https://youtube.com", browser=browser)
+
+    assert result.success is True
+    assert events == [
+        (
+            [
+                computer_automation.settings.allowed_apps[browser][0],
+                "https://youtube.com",
+            ],
+            False,
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_multi_step_system_controls_execute_in_order(monkeypatch, tmp_path):
+    monkeypatch.setattr(computer_automation.settings, "data_dir", tmp_path)
+    events = []
+    automation = computer_automation.ComputerAutomation(SimpleNamespace())
+
+    async def brightness(value):
+        events.append(("brightness", value))
+        return ActionResult(success=True, message=f"Brightness set to {value}.")
+
+    async def mute(value):
+        events.append(("mute", value))
+        return ActionResult(success=True, message=f"Muted: {value}.")
+
+    monkeypatch.setattr(automation, "set_display_brightness", brightness)
+    monkeypatch.setattr(automation, "set_volume_mute", mute)
+
+    direct = await automation.execute_command("set brightness to 70 and mute volume")
+
+    assert direct is not None
+    assert direct[0] == ["set_display_brightness", "set_volume_mute"]
+    assert direct[1].success is True
+    assert events == [("brightness", 70), ("mute", True)]
+
+
+@pytest.mark.asyncio
+async def test_app_launch_aborts_when_foreground_verification_fails(monkeypatch, tmp_path):
+    monkeypatch.setattr(computer_automation.settings, "data_dir", tmp_path)
+    events = []
+
+    class FakeSecurity:
+        async def authorize(self, **kwargs):
+            return True
+
+    automation = computer_automation.ComputerAutomation(FakeSecurity())
+    monkeypatch.setattr(
+        computer_automation.subprocess,
+        "Popen",
+        lambda args, shell: events.append((args, shell)),
+    )
+    monkeypatch.setattr(automation, "verify_foreground_window", lambda expected_title, timeout=4.0: False)
+
+    result = await automation.open_application("brve")
+
+    assert events
+    assert result.success is False
+    assert result.message == "Aborted: Brave did not focus in time, Sir."
+    assert result.error == "FOREGROUND_FOCUS_TIMEOUT"
 
 
 @pytest.mark.parametrize("online", [True, False])

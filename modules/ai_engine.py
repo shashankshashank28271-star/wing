@@ -215,6 +215,23 @@ class AIEngine:
                 "turn_language": turn_lang,
             }
 
+        execute_direct = getattr(self.automation, "execute_command", None)
+        if execute_direct is not None:
+            direct_command = await execute_direct(user_message)
+            if direct_command is not None:
+                direct_tools, direct_result = direct_command
+                tools_used.extend(direct_tools)
+                reply = direct_result.message
+                self.active_brain = "LOCAL AUTOMATION"
+                self.history.append({"role": "assistant", "content": reply})
+                return {
+                    "reply": reply,
+                    "tools_used": tools_used,
+                    "brain": self.active_brain,
+                    "language": turn_lang,
+                    "turn_language": turn_lang,
+                }
+
         mode = settings.ai_mode
         has_groq = bool(settings.groq_api_key and settings.groq_api_key != "REPLACE_ME")
         wifi_up = await self.is_wifi_online() if mode == "auto" else (mode == "online")

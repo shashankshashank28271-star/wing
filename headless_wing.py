@@ -640,6 +640,12 @@ async def _offline_direct_command(
             )
         )
 
+    execute_direct = getattr(automation, "execute_command", None)
+    if execute_direct is not None:
+        direct_command = await execute_direct(command)
+        if direct_command is not None:
+            return direct_command[1].message
+
     apps = r"youtube|calculator|chrome|browser|brave|notepad|explorer|edge|vscode"
     opening = re.search(rf"\b(?:open|launch|start|kholo|khol|chalao)\s+(?P<app>{apps})\b", lower)
     if not opening:
@@ -707,6 +713,12 @@ async def _reply_to_command(
         language = brain._detect_turn_language(command)
         result = await automation.send_whatsapp_message(*whatsapp_command)
         return result.message, language, False
+
+    execute_direct = getattr(automation, "execute_command", None)
+    if execute_direct is not None:
+        direct_command = await execute_direct(command)
+        if direct_command is not None:
+            return direct_command[1].message, brain._detect_turn_language(command), False
 
     if online:
         try:

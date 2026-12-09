@@ -26,5 +26,6 @@ pyautogui>=0.9.54
 pygetwindow>=0.0.9
 pywinauto>=0.6.9
 pyperclip>=1.9.0
+pycaw>=20240210
 pytest>=8.3.0
 pytest-asyncio>=0.24.0

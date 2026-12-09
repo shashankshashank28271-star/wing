@@ -1,0 +1,144 @@
+[
+  {
+    "name": "Brave",
+    "kind": "application",
+    "key": "brave",
+    "window_title": "Brave",
+    "aliases": ["brave browser", "brve", "brav", "bravee"]
+  },
+  {
+    "name": "Chrome",
+    "kind": "application",
+    "key": "chrome",
+    "window_title": "Chrome",
+    "aliases": ["google chrome", "chrome browser", "chorme", "crome"]
+  },
+  {
+    "name": "Microsoft Edge",
+    "kind": "application",
+    "key": "edge",
+    "window_title": "Microsoft Edge",
+    "aliases": ["edge", "microsoft edge", "edeg"]
+  },
+  {
+    "name": "VS Code",
+    "kind": "application",
+    "key": "vscode",
+    "window_title": "Visual Studio Code",
+    "aliases": ["visual studio code", "vscode", "vs code", "vscod", "visual studio"]
+  },
+  {
+    "name": "Calculator",
+    "kind": "application",
+    "key": "calculator",
+    "window_title": "Calculator",
+    "aliases": ["calc", "calcuator", "calculater"]
+  },
+  {
+    "name": "Notepad",
+    "kind": "application",
+    "key": "notepad",
+    "window_title": "Notepad",
+    "aliases": ["note pad", "notpad", "notepaad"]
+  },
+  {
+    "name": "File Explorer",
+    "kind": "application",
+    "key": "explorer",
+    "window_title": "File Explorer",
+    "aliases": ["explorer", "files", "file manager", "file exploror"]
+  },
+  {
+    "name": "WhatsApp",
+    "kind": "application",
+    "key": "whatsapp",
+    "window_title": "WhatsApp",
+    "aliases": ["whats app", "whatsapp desktop", "watsapp", "whatsap"]
+  },
+  {
+    "name": "Spotify",
+    "kind": "application",
+    "key": "spotify",
+    "launch_uri": "spotify:",
+    "window_title": "Spotify",
+    "aliases": ["spotyfy", "spotifi"]
+  },
+  {
+    "name": "Task Manager",
+    "kind": "application",
+    "key": "task_manager",
+    "executable": "taskmgr.exe",
+    "window_title": "Task Manager",
+    "aliases": ["taskmgr", "task maneger", "taskmanager"]
+  },
+  {
+    "name": "Terminal",
+    "kind": "application",
+    "key": "terminal",
+    "window_title": "Terminal",
+    "aliases": ["windows terminal", "command prompt", "powershell", "cmd", "wt"]
+  },
+  {
+    "name": "Settings",
+    "kind": "settings",
+    "uri": "ms-settings:",
+    "window_title": "Settings",
+    "aliases": ["windows settings", "system settings", "setting"]
+  },
+  {
+    "name": "Bluetooth",
+    "kind": "settings",
+    "uri": "ms-settings:bluetooth",
+    "window_title": "Settings",
+    "aliases": ["bluetooth settings", "blutooth", "blue tooth"]
+  },
+  {
+    "name": "Wi-Fi",
+    "kind": "settings",
+    "uri": "ms-settings:network-wifi",
+    "window_title": "Settings",
+    "aliases": ["wifi", "wi fi", "wireless", "wifi settings", "wi fi settings"]
+  },
+  {
+    "name": "YouTube",
+    "kind": "website",
+    "url": "https://www.youtube.com",
+    "aliases": ["utube", "you tube", "youtub", "youtube.com"]
+  },
+  {
+    "name": "Google",
+    "kind": "website",
+    "url": "https://www.google.com",
+    "aliases": ["google search", "google.com", "gogle"]
+  },
+  {
+    "name": "GitHub",
+    "kind": "website",
+    "url": "https://github.com",
+    "aliases": ["github.com", "git hub", "gihub"]
+  },
+  {
+    "name": "Supabase",
+    "kind": "website",
+    "url": "https://supabase.com",
+    "aliases": ["supabase.com", "supabse"]
+  },
+  {
+    "name": "Vercel",
+    "kind": "website",
+    "url": "https://vercel.com",
+    "aliases": ["vercel.com", "versel"]
+  },
+  {
+    "name": "Gmail",
+    "kind": "website",
+    "url": "https://mail.google.com",
+    "aliases": ["google mail", "gmail.com", "g mail"]
+  },
+  {
+    "name": "ChatGPT",
+    "kind": "website",
+    "url": "https://chatgpt.com",
+    "aliases": ["chat gpt", "chatgpt.com"]
+  }
+]

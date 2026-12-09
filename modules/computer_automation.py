@@ -7,12 +7,13 @@ import re
 import subprocess
 import time
 import unicodedata
-from urllib.parse import urlencode
-import webbrowser
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlencode, urlparse
 from typing import Any
 import mss
 import psutil
-from config import settings
+from config import BASE_DIR, settings
 from core.schemas import ActionResult, RiskLevel
 from core.security import SecurityManager
 
@@ -21,6 +22,132 @@ DEFAULT_CONTACTS = [
     {"name": "Yashas", "aliases": ["yashash", "yasas", "yashu", "yash"], "phone": ""},
     {"name": "Sandhya", "aliases": ["sandya", "sandia", "sandhyaa"], "phone": ""},
 ]
+
+
+def _load_app_registry() -> list[dict[str, Any]]:
+    registry_path = settings.data_dir / "apps.json"
+    if not registry_path.exists():
+        registry_path.parent.mkdir(parents=True, exist_ok=True)
+        default_path = BASE_DIR / "data" / "apps.json"
+        registry_path.write_text(default_path.read_text(encoding="utf-8"), encoding="utf-8")
+
+    entries = json.loads(registry_path.read_text(encoding="utf-8"))
+    if not isinstance(entries, list):
+        raise ValueError(f"Invalid app registry file: {registry_path}")
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            raise ValueError("Each app registry entry must have a string 'name'.")
+        if entry.get("kind") not in {"application", "settings", "website"}:
+            raise ValueError(f"Invalid app registry kind for {entry['name']!r}.")
+        aliases = entry.get("aliases", [])
+        if not isinstance(aliases, list) or not all(isinstance(alias, str) for alias in aliases):
+            raise ValueError(f"Aliases for {entry['name']!r} must be a list of strings.")
+        if entry["kind"] == "website" and not isinstance(entry.get("url"), str):
+            raise ValueError(f"Website target {entry['name']!r} must include a URL.")
+        if entry["kind"] == "settings" and not isinstance(entry.get("uri"), str):
+            raise ValueError(f"Settings target {entry['name']!r} must include a URI.")
+        if entry["kind"] == "application" and not (
+            isinstance(entry.get("key"), str) or isinstance(entry.get("path"), str)
+        ):
+            raise ValueError(f"Application target {entry['name']!r} needs a key or Start Menu path.")
+    return entries
+
+
+def _start_menu_targets() -> list[dict[str, Any]]:
+    if os.name != "nt":
+        return []
+
+    roots = (
+        os.getenv("ProgramData"),
+        os.getenv("APPDATA"),
+    )
+    targets: list[dict[str, Any]] = []
+    for root in roots:
+        if not root:
+            continue
+        start_menu = Path(root) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+        if not start_menu.is_dir():
+            continue
+        for shortcut in start_menu.rglob("*.lnk"):
+            targets.append(
+                {
+                    "name": shortcut.stem,
+                    "kind": "start_menu",
+                    "path": str(shortcut),
+                    "window_title": shortcut.stem,
+                    "aliases": [],
+                }
+            )
+    return targets
+
+
+def _target_aliases(entry: dict[str, Any]) -> list[str]:
+    return [entry["name"], *entry.get("aliases", [])]
+
+
+def _unique_target(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+    unique = {entry["name"].casefold(): entry for entry in entries}
+    return next(iter(unique.values())) if len(unique) == 1 else None
+
+
+def _match_target_in_catalog(raw_name: str, entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+    cleaned = _clean_contact_name(raw_name)
+    normalized = _normalize_contact_name(cleaned)
+    phonetic = _phonetic_contact_name(cleaned)
+    if not normalized:
+        return None
+
+    exact = [
+        entry
+        for entry in entries
+        if any(_normalize_contact_name(alias) == normalized for alias in _target_aliases(entry))
+    ]
+    if exact:
+        return _unique_target(exact)
+
+    phonetic_matches = [
+        entry
+        for entry in entries
+        if any(_phonetic_contact_name(alias) == phonetic for alias in _target_aliases(entry))
+    ]
+    if phonetic_matches:
+        return _unique_target(phonetic_matches)
+
+    for normalize in (_normalize_contact_name, _phonetic_contact_name):
+        aliases: dict[str, list[dict[str, Any]]] = {}
+        for entry in entries:
+            for alias in _target_aliases(entry):
+                candidate = normalize(alias)
+                if candidate:
+                    aliases.setdefault(candidate, []).append(entry)
+        candidate_name = normalize(cleaned)
+        close = get_close_matches(candidate_name, list(aliases), n=1, cutoff=0.58)
+        if close:
+            resolved = _unique_target(aliases[close[0]])
+            if resolved:
+                return resolved
+    return None
+
+
+def _resolve_target_spec(raw_name: str) -> dict[str, Any] | None:
+    entries = _load_app_registry()
+    resolved = _match_target_in_catalog(raw_name, entries)
+    if resolved:
+        return resolved
+    return _match_target_in_catalog(raw_name, _start_menu_targets())
+
+
+def resolve_target_name(raw_name: str) -> str:
+    resolved = _resolve_target_spec(raw_name)
+    return resolved["name"] if resolved else _clean_contact_name(raw_name)
+
+
+@dataclass(frozen=True)
+class DirectCommandAction:
+    kind: str
+    value: str = ""
+    browser: str | None = None
+    target: dict[str, Any] | None = None
 
 
 def _clean_contact_name(name: str) -> str:
@@ -367,6 +494,121 @@ def _chat_header_matches(window: Any, contact: str) -> bool:
     return False
 
 
+def _split_command_steps(command: str) -> list[str]:
+    separator = re.compile(
+        r"\s+(?:and|then)\s+(?="
+        r"(?:open|launch|start|search|play|set|mute|unmute|turn|enable|disable|"
+        r"text|message|msg|send|whatsapp)\b)",
+        flags=re.IGNORECASE,
+    )
+    return [step.strip(" ,.") for step in separator.split(command.strip()) if step.strip(" ,.")]
+
+
+def _parse_direct_action(command: str) -> DirectCommandAction | None:
+    command = _strip_command_fillers(command)
+    if not command:
+        return None
+
+    match = re.match(r"^(?:open|launch|start)\s+(.+?)\s+in\s+(.+?)\s*$", command, flags=re.IGNORECASE)
+    if match:
+        target = _resolve_target_spec(match.group(1))
+        browser_target = _resolve_target_spec(match.group(2))
+        if (
+            target
+            and target["kind"] == "website"
+            and browser_target
+            and browser_target.get("key") in {"brave", "chrome"}
+        ):
+            return DirectCommandAction(
+                "open_website",
+                target=target,
+                browser=str(browser_target["key"]),
+            )
+        return None
+
+    match = re.match(
+        r"^(?:search|look\s+up|find)\s+(.+?)\s+(?:on|in)\s+(.+?)\s*$",
+        command,
+        flags=re.IGNORECASE,
+    )
+    if match:
+        engine = _resolve_target_spec(match.group(2))
+        if not engine or engine["name"].casefold() not in {"youtube", "google", "github"}:
+            return None
+        return DirectCommandAction(
+            "search",
+            value=match.group(1).strip(),
+            browser=None,
+            target=engine,
+        )
+
+    match = re.match(r"^play\s+(.+?)\s+on\s+(.+?)\s*$", command, flags=re.IGNORECASE)
+    if match:
+        engine = _resolve_target_spec(match.group(2))
+        if not engine or engine["name"].casefold() != "youtube":
+            return None
+        return DirectCommandAction(
+            "search",
+            value=match.group(1).strip(),
+            target=engine,
+        )
+
+    match = re.match(r"^(?:search|look\s+up|find)\s+(.+)$", command, flags=re.IGNORECASE)
+    if match:
+        return DirectCommandAction(
+            "search",
+            value=match.group(1).strip(),
+            target={"name": "Google", "kind": "website"},
+        )
+
+    match = re.match(r"^(?:set\s+)?brightness\s+(?:to\s+)?(\d{1,3})\s*$", command, flags=re.IGNORECASE)
+    if match:
+        return DirectCommandAction("brightness", value=match.group(1))
+
+    match = re.match(r"^(?:set\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*$", command, flags=re.IGNORECASE)
+    if match:
+        return DirectCommandAction("volume", value=match.group(1))
+
+    match = re.match(r"^(mute|unmute)(?:\s+(?:the\s+)?volume)?\s*$", command, flags=re.IGNORECASE)
+    if match:
+        return DirectCommandAction("mute", value="true" if match.group(1).casefold() == "mute" else "false")
+
+    match = re.match(r"^(?:open|launch|start)\s+(.+)$", command, flags=re.IGNORECASE)
+    if match:
+        raw_target = match.group(1).strip()
+        if raw_target.startswith(("http://", "https://")):
+            return DirectCommandAction("open_website", value=raw_target)
+        target = (
+            _resolve_target_spec(settings.preferred_browser)
+            if raw_target.casefold() in {"browser", "web browser"}
+            else _resolve_target_spec(raw_target)
+        )
+        if target:
+            return DirectCommandAction(
+                "open_website" if target["kind"] == "website" else "open_application",
+                target=target,
+            )
+    return None
+
+
+def _audio_endpoint():
+    from ctypes import POINTER, cast
+    from comtypes import CLSCTX_ALL
+    from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+
+    speakers = AudioUtilities.GetSpeakers()
+    interface = speakers.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+    return cast(interface, POINTER(IAudioEndpointVolume))
+
+
+def _set_system_mute(muted: bool) -> None:
+    _audio_endpoint().SetMute(1 if muted else 0, None)
+
+
+def _set_master_volume(percentage: int) -> None:
+    _audio_endpoint().SetMasterVolumeLevelScalar(percentage / 100, None)
+
+
 def parse_save_whatsapp_contact_command(command: str) -> tuple[str, str] | None:
     match = re.match(
         r"^(?:save\s+contact|add\s+whatsapp\s+contact)\s+"
@@ -386,6 +628,266 @@ def parse_save_whatsapp_contact_command(command: str) -> tuple[str, str] | None:
 class ComputerAutomation:
     def __init__(self, security: SecurityManager) -> None:
         self.security = security
+
+    def verify_foreground_window(self, expected_title: str, timeout: float = 4.0) -> bool:
+        expected = expected_title.strip().casefold()
+        if os.name != "nt" or not expected:
+            return False
+
+        import pygetwindow
+        from pywinauto import Desktop
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            active_title = (pygetwindow.getActiveWindowTitle() or "").strip()
+            if expected in active_title.casefold():
+                active_key = active_title.casefold()
+                window_titles = [
+                    (window.window_text() or "").casefold()
+                    for window in Desktop(backend="uia").windows()
+                ]
+                if any(
+                    title and (expected in title or title in active_key or active_key in title)
+                    for title in window_titles
+                ):
+                    return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+
+    async def execute_command(
+        self,
+        command: str,
+    ) -> tuple[list[str], ActionResult] | None:
+        saved_contact = parse_save_whatsapp_contact_command(command)
+        if saved_contact:
+            return ["save_whatsapp_contact"], self.save_whatsapp_contact(*saved_contact)
+
+        whatsapp_command = parse_whatsapp_command(command)
+        if whatsapp_command:
+            return ["send_whatsapp_message"], await self.send_whatsapp_message(*whatsapp_command)
+
+        steps = _split_command_steps(command)
+        actions: list[DirectCommandAction | tuple[str, tuple[str, str]]] = []
+        current_browser = settings.preferred_browser
+        for step in steps:
+            whatsapp_step = parse_whatsapp_command(step)
+            if whatsapp_step:
+                actions.append(("whatsapp", whatsapp_step))
+                continue
+            action = _parse_direct_action(step)
+            if action is None:
+                return None
+            if action.kind == "open_application" and action.target:
+                app_key = action.target.get("key")
+                if app_key in {"brave", "chrome"}:
+                    current_browser = app_key
+            if action.kind == "open_website" and action.browser:
+                current_browser = action.browser
+            actions.append(action)
+
+        if not actions:
+            return None
+
+        results: list[ActionResult] = []
+        tool_names: list[str] = []
+        for action in actions:
+            if isinstance(action, tuple):
+                tool_names.append("send_whatsapp_message")
+                result = await self.send_whatsapp_message(*action[1])
+                results.append(result)
+                if not result.success:
+                    break
+                continue
+
+            if action.kind == "open_application":
+                tool_names.append("open_application")
+                target = action.target or {}
+                results.append(await self.open_application(str(target.get("name", action.value))))
+            elif action.kind == "open_website":
+                tool_names.append("open_website")
+                target = action.target or {}
+                url = action.value or str(target.get("url", ""))
+                browser = action.browser or current_browser
+                results.append(await self.open_website(url, browser=browser))
+            elif action.kind == "search":
+                target = action.target or {}
+                engine = str(target.get("name", "Google")).casefold()
+                query_key = {"youtube": "search_query", "google": "q", "github": "q"}.get(engine, "q")
+                base_url = {
+                    "youtube": "https://www.youtube.com/results",
+                    "google": "https://www.google.com/search",
+                    "github": "https://github.com/search",
+                }.get(engine, "https://www.google.com/search")
+                search_url = f"{base_url}?{urlencode({query_key: action.value})}"
+                tool_names.append("search_browser")
+                results.append(await self.open_website(search_url, browser=current_browser))
+            elif action.kind == "brightness":
+                tool_names.append("set_display_brightness")
+                results.append(await self.set_display_brightness(int(action.value)))
+            elif action.kind == "volume":
+                tool_names.append("set_system_volume")
+                results.append(await self.set_system_volume(int(action.value)))
+            elif action.kind == "mute":
+                tool_names.append("set_volume_mute")
+                results.append(await self.set_volume_mute(action.value == "true"))
+
+            if results[-1].success is False:
+                break
+
+        completed = [result.message for result in results if result.message]
+        success = len(results) == len(actions) and all(result.success for result in results)
+        return tool_names, ActionResult(
+            success=success,
+            message=" ".join(completed),
+            error=next((result.error for result in results if result.error), None),
+        )
+
+    async def _authorize_local_action(
+        self,
+        action: str,
+        description: str,
+        parameters: dict[str, Any],
+    ) -> bool:
+        return await self.security.authorize(
+            action=action,
+            description=description,
+            risk=RiskLevel.CONFIRM,
+            parameters=parameters,
+        )
+
+    async def _launch_application_target(self, target: dict[str, Any]) -> ActionResult:
+        name = str(target["name"])
+        expected_title = str(target.get("window_title", name))
+        try:
+            if target["kind"] == "settings":
+                os.startfile(target["uri"])
+            elif target["kind"] == "start_menu":
+                os.startfile(target["path"])
+            elif target.get("launch_uri"):
+                os.startfile(target["launch_uri"])
+            elif target.get("key") == "whatsapp":
+                os.startfile("whatsapp:")
+            else:
+                key = str(target.get("key", ""))
+                candidates = settings.allowed_apps.get(key, [])
+                if target.get("executable"):
+                    candidates = [target["executable"], *candidates]
+                if not candidates:
+                    shortcut = next(
+                        (
+                            item
+                            for item in _start_menu_targets()
+                            if _normalize_contact_name(item["name"])
+                            == _normalize_contact_name(name)
+                        ),
+                        None,
+                    )
+                    if shortcut:
+                        os.startfile(shortcut["path"])
+                    else:
+                        return ActionResult(
+                            success=False,
+                            message=f"Application '{name}' is not installed or available in Start Menu.",
+                        )
+                else:
+                    launched = False
+                    for candidate in candidates:
+                        try:
+                            subprocess.Popen([candidate], shell=False)
+                            launched = True
+                            if key == "terminal":
+                                executable = Path(candidate).name.casefold()
+                                if "powershell" in executable:
+                                    expected_title = "PowerShell"
+                                elif executable in {"cmd.exe", "cmd"}:
+                                    expected_title = "Command Prompt"
+                            break
+                        except FileNotFoundError:
+                            continue
+                    if not launched:
+                        return ActionResult(
+                            success=False,
+                            message=f"Application '{name}' could not be launched.",
+                        )
+        except (OSError, ValueError) as exc:
+            return ActionResult(success=False, message=f"Failed launching {name}.", error=str(exc))
+
+        focused = await asyncio.to_thread(self.verify_foreground_window, expected_title, 4.0)
+        if not focused:
+            return ActionResult(
+                success=False,
+                message=f"Aborted: {name} did not focus in time, Sir.",
+                error="FOREGROUND_FOCUS_TIMEOUT",
+            )
+        return ActionResult(success=True, message=f"Launched {name}, Sir.")
+
+    async def set_display_brightness(self, percentage: int) -> ActionResult:
+        if not 0 <= percentage <= 100:
+            return ActionResult(success=False, message="Brightness must be between 0 and 100 percent.")
+        approved = await self._authorize_local_action(
+            "set_display_brightness",
+            f"Set display brightness to {percentage} percent",
+            {"percentage": percentage},
+        )
+        if not approved:
+            return ActionResult(success=False, message="Display brightness change denied by Sir.")
+
+        script = (
+            "$methods = Get-CimInstance -Namespace root/WMI "
+            "-ClassName WmiMonitorBrightnessMethods; "
+            "if (-not $methods) { Write-Error 'No brightness controls found'; exit 1 }; "
+            f"$methods | ForEach-Object {{ $_.WmiSetBrightness(1, {percentage}) | Out-Null }}"
+        )
+        try:
+            completed = await asyncio.to_thread(
+                subprocess.run,
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True,
+                text=True,
+                timeout=12,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return ActionResult(success=False, message="Failed to set display brightness.", error=str(exc))
+        if completed.returncode:
+            return ActionResult(
+                success=False,
+                message="Failed to set display brightness.",
+                error=(completed.stderr or completed.stdout).strip(),
+            )
+        return ActionResult(success=True, message=f"Set brightness to {percentage} percent, Sir.")
+
+    async def set_system_volume(self, percentage: int) -> ActionResult:
+        if not 0 <= percentage <= 100:
+            return ActionResult(success=False, message="Volume must be between 0 and 100 percent.")
+        approved = await self._authorize_local_action(
+            "set_system_volume",
+            f"Set system volume to {percentage} percent",
+            {"percentage": percentage},
+        )
+        if not approved:
+            return ActionResult(success=False, message="Volume change denied by Sir.")
+        try:
+            await asyncio.to_thread(_set_master_volume, percentage)
+        except Exception as exc:
+            return ActionResult(success=False, message="Failed to set system volume.", error=str(exc))
+        return ActionResult(success=True, message=f"Set volume to {percentage} percent, Sir.")
+
+    async def set_volume_mute(self, muted: bool) -> ActionResult:
+        operation = "Mute" if muted else "Unmute"
+        approved = await self._authorize_local_action(
+            "set_volume_mute",
+            f"{operation} system volume",
+            {"muted": muted},
+        )
+        if not approved:
+            return ActionResult(success=False, message=f"{operation} volume denied by Sir.")
+        try:
+            await asyncio.to_thread(_set_system_mute, muted)
+        except Exception as exc:
+            return ActionResult(success=False, message=f"Failed to {operation.lower()} system volume.", error=str(exc))
+        return ActionResult(success=True, message=f"{operation}d volume, Sir.")
 
     def save_whatsapp_contact(self, name: str, phone: str) -> ActionResult:
         cleaned_name = _clean_contact_name(name)
@@ -436,17 +938,14 @@ class ComputerAutomation:
         def _send() -> None:
             import pyautogui
             import pygetwindow
+            import pyperclip
             from pywinauto import Desktop
 
             def require_whatsapp_foreground() -> None:
-                for _ in range(20):
-                    title = pygetwindow.getActiveWindowTitle() or ""
-                    if "whatsapp" in title.casefold():
-                        return
-                    time.sleep(0.1)
-                raise RuntimeError(
-                    "WhatsApp Desktop is not the active foreground window; message was not sent."
-                )
+                if not self.verify_foreground_window("WhatsApp", timeout=4.0):
+                    raise RuntimeError(
+                        "Aborted: WhatsApp did not focus in time, Sir."
+                    )
 
             def whatsapp_window(desktop: Any) -> Any:
                 active_title = pygetwindow.getActiveWindowTitle() or ""
@@ -485,21 +984,26 @@ class ComputerAutomation:
             desktop = Desktop(backend="uia")
             window = whatsapp_window(desktop)
             search_edit = _find_edit_control(window, "search")
+            require_whatsapp_foreground()
             search_edit.click_input()
+            require_whatsapp_foreground()
             search_edit.set_edit_text("")
+            require_whatsapp_foreground()
             search_edit.set_edit_text(contact)
             time.sleep(1.5)
             require_whatsapp_foreground()
             contact_item = _find_contact_list_item(window, contact)
             if contact_item is None:
                 raise WhatsAppTargetVerificationError(_whatsapp_abort_message(contact))
+            require_whatsapp_foreground()
             contact_item.click_input()
             time.sleep(0.7)
             require_whatsapp_foreground()
             require_verified_header(window)
             message_edit = _find_edit_control(window, "message")
+            require_whatsapp_foreground()
             message_edit.click_input()
-            import pyperclip
+            require_whatsapp_foreground()
             pyperclip.copy(message)
             pyautogui.hotkey("ctrl", "v")
             time.sleep(0.3)
@@ -528,26 +1032,21 @@ class ComputerAutomation:
         )
 
     async def open_application(self, app_key: str) -> ActionResult:
-        key = app_key.strip().lower()
-        candidates = settings.allowed_apps.get(key, [app_key])
-        approved = await self.security.authorize(
-            action="open_application",
-            description=f"Launch application: {app_key}",
-            risk=RiskLevel.CONFIRM,
-            parameters={"app": app_key},
+        requested = app_key.strip()
+        if requested.casefold() == "browser":
+            requested = settings.preferred_browser
+        target = _resolve_target_spec(requested)
+        if not target or target["kind"] not in {"application", "settings", "start_menu"}:
+            return ActionResult(success=False, message=f"Application '{app_key}' was not found.")
+
+        approved = await self._authorize_local_action(
+            "open_application",
+            f"Launch application: {target['name']}",
+            {"app": target["name"]},
         )
         if not approved:
             return ActionResult(success=False, message="Application launch denied by Sir.")
-
-        for cmd in candidates:
-            try:
-                subprocess.Popen([cmd], shell=False)
-                return ActionResult(success=True, message=f"Launched '{cmd}'.")
-            except FileNotFoundError:
-                continue
-            except Exception as exc:
-                return ActionResult(success=False, message=f"Failed launching {cmd}", error=str(exc))
-        return ActionResult(success=False, message=f"Application '{app_key}' not found on system.")
+        return await self._launch_application_target(target)
 
     async def close_application(self, process_name: str) -> ActionResult:
         approved = await self.security.authorize(
@@ -571,33 +1070,61 @@ class ComputerAutomation:
                 continue
         return ActionResult(success=True, message=f"Terminated {terminated} process(es) matching '{process_name}'.")
 
-    async def open_website(self, url: str) -> ActionResult:
-        clean_url = url if url.startswith(("http://", "https://")) else f"https://{url}"
-        approved = await self.security.authorize(
-            action="open_website",
-            description=f"Open URL in browser: {clean_url}",
-            risk=RiskLevel.CONFIRM,
-            parameters={"url": clean_url},
+    async def open_website(self, url: str, browser: str | None = None) -> ActionResult:
+        clean_url = url.strip()
+        if not clean_url.startswith(("http://", "https://")):
+            clean_url = f"https://{clean_url}"
+        if not urlparse(clean_url).hostname:
+            return ActionResult(success=False, message="A valid website URL is required.")
+
+        browser_name = (browser or settings.preferred_browser).strip()
+        browser_target = _resolve_target_spec(browser_name)
+        if not browser_target or browser_target.get("key") not in {"brave", "chrome"}:
+            return ActionResult(success=False, message=f"Unsupported browser: {browser_name}.")
+        browser_key = str(browser_target["key"])
+        candidates = settings.allowed_apps.get(browser_key, [])
+        if not candidates:
+            return ActionResult(success=False, message=f"{browser_target['name']} is not configured.")
+
+        approved = await self._authorize_local_action(
+            "open_website",
+            f"Open URL in {browser_target['name']}: {clean_url}",
+            {"url": clean_url, "browser": browser_target["name"]},
         )
         if not approved:
             return ActionResult(success=False, message="Browser navigation denied by Sir.")
 
-        # Try launching via preferred browser candidates first
-        pref = settings.preferred_browser.lower()
-        candidates = settings.allowed_apps.get(pref, settings.allowed_apps.get("browser", []))
-        opened = False
-        for cmd in candidates:
+        for candidate in candidates:
             try:
-                subprocess.Popen([cmd, clean_url], shell=False)
-                opened = True
+                subprocess.Popen([candidate, clean_url], shell=False)
                 break
-            except Exception:
+            except FileNotFoundError:
                 continue
+            except OSError as exc:
+                return ActionResult(
+                    success=False,
+                    message=f"Failed launching {browser_target['name']}.",
+                    error=str(exc),
+                )
+        else:
+            return ActionResult(
+                success=False,
+                message=f"{browser_target['name']} could not be launched.",
+                error="BROWSER_EXECUTABLE_NOT_FOUND",
+            )
 
-        if not opened:
-            await asyncio.to_thread(webbrowser.open, clean_url)
-
-        return ActionResult(success=True, message=f"Opened {clean_url} in browser.")
+        focused = await asyncio.to_thread(
+            self.verify_foreground_window,
+            str(browser_target.get("window_title", browser_target["name"])),
+            4.0,
+        )
+        if not focused:
+            return ActionResult(
+                success=False,
+                message=f"Aborted: {browser_target['name']} did not focus in time, Sir.",
+                error="FOREGROUND_FOCUS_TIMEOUT",
+            )
+        return ActionResult(success=True, message=f"Opened {clean_url} in {browser_target['name']}, Sir.")
 
     async def take_screenshot(self) -> ActionResult:
         approved = await self.security.authorize(
