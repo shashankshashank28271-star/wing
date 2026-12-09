@@ -3,6 +3,7 @@ import json
 import sys
 import wave
 from types import ModuleType, SimpleNamespace
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 import numpy as np
@@ -144,11 +145,32 @@ def test_security_sandbox_and_allowlist():
 def test_whatsapp_contact_name_fuzzy_resolution(tmp_path, monkeypatch):
     monkeypatch.setattr(computer_automation.settings, "data_dir", tmp_path)
 
-    assert computer_automation.resolve_contact_name("yashash") == "Yashas"
-    assert computer_automation.resolve_contact_name("yasas") == "Yashas"
-    assert computer_automation.resolve_contact_name("sandya") == "Sandhya"
-    assert computer_automation.resolve_contact_name("New Contact") == "New Contact"
+    assert computer_automation.resolve_contact_name("yashash") == ("Yashas", "")
+    assert computer_automation.resolve_contact_name("yasas") == ("Yashas", "")
+    assert computer_automation.resolve_contact_name("sandya") == ("Sandhya", "")
+    assert computer_automation.resolve_contact_name("New Contact") == ("New Contact", "")
     assert (tmp_path / "contacts.json").exists()
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["save contact Mira +91 98765 43210", "add whatsapp contact Mira +91 98765 43210"],
+)
+@pytest.mark.asyncio
+async def test_ai_engine_saves_whatsapp_contact_without_provider(tmp_path, monkeypatch, command):
+    monkeypatch.setattr(computer_automation.settings, "data_dir", tmp_path)
+    automation = computer_automation.ComputerAutomation(SimpleNamespace())
+    brain = headless_wing.AIEngine(None, None, None, None, None, automation)
+
+    async def unexpected_provider_probe():
+        raise AssertionError("Contact-save commands must be routed before provider selection.")
+
+    monkeypatch.setattr(brain, "is_wifi_online", unexpected_provider_probe)
+    result = await brain.chat(command)
+
+    assert result["tools_used"] == ["save_whatsapp_contact"]
+    assert result["reply"] == "Saved WhatsApp contact Mira."
+    assert computer_automation.resolve_contact_name("Mira") == ("Mira", "+919876543210")
 
 
 @pytest.mark.asyncio
@@ -161,9 +183,12 @@ async def test_whatsapp_direct_command_parses_contact_and_message(monkeypatch):
     gui.press = lambda key: events.append(("press", key))
     gui.getActiveWindow = lambda: SimpleNamespace(left=10, top=20, width=1000, height=800)
     gui.click = lambda *point: events.append(("click", *point))
+    window_tools = ModuleType("pygetwindow")
+    window_tools.getActiveWindowTitle = lambda: "WhatsApp"
 
     monkeypatch.setitem(sys.modules, "pyperclip", clipboard)
     monkeypatch.setitem(sys.modules, "pyautogui", gui)
+    monkeypatch.setitem(sys.modules, "pygetwindow", window_tools)
     monkeypatch.setattr(
         computer_automation.os,
         "startfile",
@@ -182,7 +207,7 @@ async def test_whatsapp_direct_command_parses_contact_and_message(monkeypatch):
     assert reply == "Sent WhatsApp message to Yashas: come minecraft, Sir."
     assert events == [
         ("start", "whatsapp:"),
-        ("sleep", 2.2),
+        ("sleep", 2.0),
         ("press", "esc"),
         ("press", "esc"),
         ("hotkey", "ctrl", "f"),
@@ -192,15 +217,100 @@ async def test_whatsapp_direct_command_parses_contact_and_message(monkeypatch):
         ("hotkey", "ctrl", "v"),
         ("sleep", 1.5),
         ("press", "down"),
-        ("sleep", 0.4),
         ("press", "enter"),
-        ("sleep", 0.6),
+        ("sleep", 0.7),
         ("click", 710, 775),
         ("copy", "come minecraft"),
         ("hotkey", "ctrl", "v"),
         ("sleep", 0.3),
         ("press", "enter"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_direct_phone_link_uses_saved_number(monkeypatch, tmp_path):
+    monkeypatch.setattr(computer_automation.settings, "data_dir", tmp_path)
+    (tmp_path / "contacts.json").write_text(
+        json.dumps(
+            [{"name": "Yashas", "aliases": ["yash"], "phone": "+91 (98765) 43210"}]
+        ),
+        encoding="utf-8",
+    )
+    events = []
+    gui = ModuleType("pyautogui")
+    gui.press = lambda key: events.append(("press", key))
+    window_tools = ModuleType("pygetwindow")
+    window_tools.getActiveWindowTitle = lambda: "WhatsApp"
+    clipboard = ModuleType("pyperclip")
+    clipboard.copy = lambda text: events.append(("copy", text))
+    monkeypatch.setitem(sys.modules, "pyautogui", gui)
+    monkeypatch.setitem(sys.modules, "pygetwindow", window_tools)
+    monkeypatch.setitem(sys.modules, "pyperclip", clipboard)
+    monkeypatch.setattr(
+        computer_automation.os,
+        "startfile",
+        lambda uri: events.append(("start", uri)),
+        raising=False,
+    )
+    monkeypatch.setattr(computer_automation.time, "sleep", lambda delay: events.append(("sleep", delay)))
+    automation = computer_automation.ComputerAutomation(SimpleNamespace())
+
+    result = await automation.send_whatsapp_message("Yash", "Hi, Sandhya!")
+
+    assert result.success is True
+    assert result.message == "Sent WhatsApp message to Yashas: Hi, Sandhya!, Sir."
+    launch_uri = next(event[1] for event in events if event[0] == "start")
+    parsed_uri = urlparse(launch_uri)
+    assert parsed_uri.scheme == "whatsapp"
+    assert parsed_uri.netloc == "send"
+    assert parse_qs(parsed_uri.query) == {
+        "phone": ["919876543210"],
+        "text": ["Hi, Sandhya!"],
+    }
+    assert events == [
+        ("start", launch_uri),
+        ("sleep", 2.5),
+        ("press", "enter"),
+    ]
+
+
+@pytest.mark.parametrize("phone", ["", "+919876543210"])
+@pytest.mark.asyncio
+async def test_whatsapp_does_not_send_when_another_window_is_foreground(
+    monkeypatch,
+    tmp_path,
+    phone,
+):
+    monkeypatch.setattr(computer_automation.settings, "data_dir", tmp_path)
+    (tmp_path / "contacts.json").write_text(
+        json.dumps([{"name": "Yashas", "aliases": [], "phone": phone}]),
+        encoding="utf-8",
+    )
+    events = []
+    gui = ModuleType("pyautogui")
+    gui.press = lambda key: events.append(("press", key))
+    window_tools = ModuleType("pygetwindow")
+    window_tools.getActiveWindowTitle = lambda: "Notepad"
+    clipboard = ModuleType("pyperclip")
+    clipboard.copy = lambda text: events.append(("copy", text))
+    monkeypatch.setitem(sys.modules, "pyautogui", gui)
+    monkeypatch.setitem(sys.modules, "pygetwindow", window_tools)
+    monkeypatch.setitem(sys.modules, "pyperclip", clipboard)
+    monkeypatch.setattr(
+        computer_automation.os,
+        "startfile",
+        lambda uri: events.append(("start", uri)),
+        raising=False,
+    )
+    monkeypatch.setattr(computer_automation.time, "sleep", lambda delay: None)
+    automation = computer_automation.ComputerAutomation(SimpleNamespace())
+
+    result = await automation.send_whatsapp_message("Yashas", "Hello")
+
+    assert result.success is False
+    assert "not the active foreground window" in result.message
+    assert ("press", "enter") not in events
+    assert ("copy", "Hello") not in events
 
 
 @pytest.mark.asyncio
@@ -409,9 +519,12 @@ def test_main_chat_sends_whatsapp_directly_in_all_modes(
     gui.press = lambda key: events.append(("press", key))
     gui.getActiveWindow = lambda: SimpleNamespace(left=0, top=0, width=1000, height=800)
     gui.click = lambda *point: events.append(("click", *point))
+    window_tools = ModuleType("pygetwindow")
+    window_tools.getActiveWindowTitle = lambda: "WhatsApp"
 
     monkeypatch.setitem(sys.modules, "pyperclip", clipboard)
     monkeypatch.setitem(sys.modules, "pyautogui", gui)
+    monkeypatch.setitem(sys.modules, "pygetwindow", window_tools)
     monkeypatch.setattr(
         computer_automation.os,
         "startfile",
@@ -442,7 +555,7 @@ def test_main_chat_sends_whatsapp_directly_in_all_modes(
     assert response.json()["tools_used"] == ["send_whatsapp_message"]
     assert events == [
         ("start", "whatsapp:"),
-        ("sleep", 2.2),
+        ("sleep", 2.0),
         ("press", "esc"),
         ("press", "esc"),
         ("hotkey", "ctrl", "f"),
@@ -452,9 +565,8 @@ def test_main_chat_sends_whatsapp_directly_in_all_modes(
         ("hotkey", "ctrl", "v"),
         ("sleep", 1.5),
         ("press", "down"),
-        ("sleep", 0.4),
         ("press", "enter"),
-        ("sleep", 0.6),
+        ("sleep", 0.7),
         ("click", 700, 755),
         ("copy", message),
         ("hotkey", "ctrl", "v"),

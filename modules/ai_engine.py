@@ -7,8 +7,11 @@ from typing import Any
 from openai import AsyncOpenAI
 from config import settings
 from core.schemas import ActionResult
-from modules.computer_automation import ComputerAutomation
-from modules.computer_automation import parse_whatsapp_command
+from modules.computer_automation import (
+    ComputerAutomation,
+    parse_save_whatsapp_contact_command,
+    parse_whatsapp_command,
+)
 from modules.file_intelligence import FileIntelligence
 from modules.memory_manager import MemoryManager
 from modules.plugin_loader import PLUGIN_REGISTRY, load_all_plugins, run_plugin_tool
@@ -179,6 +182,21 @@ class AIEngine:
         self.history = self.history[-12:]
         tools_used: list[str] = []
         turn_lang = self._detect_turn_language(user_message)
+        save_contact_command = parse_save_whatsapp_contact_command(user_message)
+        if save_contact_command:
+            tools_used.append("save_whatsapp_contact")
+            result = self.automation.save_whatsapp_contact(*save_contact_command)
+            reply = result.message
+            self.active_brain = "LOCAL AUTOMATION"
+            self.history.append({"role": "assistant", "content": reply})
+            return {
+                "reply": reply,
+                "tools_used": tools_used,
+                "brain": self.active_brain,
+                "language": turn_lang,
+                "turn_language": turn_lang,
+            }
+
         whatsapp_command = parse_whatsapp_command(user_message)
         if whatsapp_command:
             tools_used.append("send_whatsapp_message")

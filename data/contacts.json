@@ -1,19 +1,21 @@
-{
-  "contacts": [
-    {
-      "name": "Yashas",
-      "aliases": [
-        "Yashash",
-        "Yasas"
-      ],
-      "phone": null
-    },
-    {
-      "name": "Sandhya",
-      "aliases": [
-        "Sandya"
-      ],
-      "phone": null
-    }
-  ]
-}
+[
+  {
+    "name": "Yashas",
+    "aliases": [
+      "yashash",
+      "yasas",
+      "yashu",
+      "yash"
+    ],
+    "phone": ""
+  },
+  {
+    "name": "Sandhya",
+    "aliases": [
+      "sandya",
+      "sandia",
+      "sandhyaa"
+    ],
+    "phone": ""
+  }
+]

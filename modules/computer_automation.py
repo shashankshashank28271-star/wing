@@ -7,6 +7,7 @@ import re
 import subprocess
 import time
 import unicodedata
+from urllib.parse import urlencode
 import webbrowser
 from typing import Any
 import mss
@@ -16,12 +17,10 @@ from core.schemas import ActionResult, RiskLevel
 from core.security import SecurityManager
 
 
-DEFAULT_CONTACTS = {
-    "contacts": [
-        {"name": "Yashas", "aliases": ["Yashash", "Yasas"], "phone": None},
-        {"name": "Sandhya", "aliases": ["Sandya"], "phone": None},
-    ]
-}
+DEFAULT_CONTACTS = [
+    {"name": "Yashas", "aliases": ["yashash", "yasas", "yashu", "yash"], "phone": ""},
+    {"name": "Sandhya", "aliases": ["sandya", "sandia", "sandhyaa"], "phone": ""},
+]
 
 
 def _clean_contact_name(name: str) -> str:
@@ -36,9 +35,22 @@ def _normalize_contact_name(name: str) -> str:
 
 def _phonetic_contact_name(name: str) -> str:
     normalized = _normalize_contact_name(name)
-    for spelling, sound in (("sh", "s"), ("dh", "d"), ("th", "t"), ("ph", "f"), ("kh", "k")):
+    for spelling, sound in (("ph", "f"), ("th", "t"), ("kh", "k")):
         normalized = normalized.replace(spelling, sound)
+    normalized = normalized.replace("h", "")
     return re.sub(r"(.)\1+", r"\1", normalized)
+
+
+def _consonant_contact_name(name: str) -> str:
+    return re.sub(r"[aeiou]", "", _phonetic_contact_name(name))
+
+
+def _normalize_phone_number(phone: str) -> str:
+    value = phone.strip()
+    digits = re.sub(r"\D", "", value)
+    if not digits:
+        return ""
+    return ("+" if value.startswith("+") else "") + digits
 
 
 def _load_contacts() -> list[dict[str, Any]]:
@@ -51,20 +63,30 @@ def _load_contacts() -> list[dict[str, Any]]:
         )
 
     data = json.loads(contacts_path.read_text(encoding="utf-8"))
-    contacts = data.get("contacts") if isinstance(data, dict) else None
+    contacts = data.get("contacts") if isinstance(data, dict) else data
     if not isinstance(contacts, list):
         raise ValueError(f"Invalid WhatsApp contacts file: {contacts_path}")
+    for contact in contacts:
+        if not isinstance(contact, dict) or not isinstance(contact.get("name"), str):
+            raise ValueError("Each WhatsApp contact must include a string 'name'.")
+        aliases = contact.get("aliases", [])
+        if not isinstance(aliases, list) or not all(isinstance(alias, str) for alias in aliases):
+            raise ValueError(f"Aliases for WhatsApp contact {contact['name']!r} must be a list of strings.")
+        phone = contact.get("phone", "")
+        if phone is not None and not isinstance(phone, str):
+            raise ValueError(f"Phone number for WhatsApp contact {contact['name']!r} must be a string.")
     return contacts
 
 
-def resolve_contact_name(spoken_name: str) -> str:
-    cleaned = _clean_contact_name(spoken_name)
+def resolve_contact_name(raw_name: str) -> tuple[str, str]:
+    cleaned = _clean_contact_name(raw_name)
     if not cleaned:
-        return ""
+        return "", ""
 
-    names: dict[str, str] = {}
-    normalized_names: dict[str, str] = {}
-    phonetic_names: dict[str, str] = {}
+    exact_names: dict[str, tuple[str, str]] = {}
+    phonetic_names: dict[str, list[tuple[str, str]]] = {}
+    consonant_names: dict[str, list[tuple[str, str]]] = {}
+    normalized_names: dict[str, list[tuple[str, str]]] = {}
     for contact in _load_contacts():
         if not isinstance(contact, dict) or not isinstance(contact.get("name"), str):
             raise ValueError("Each WhatsApp contact must include a string 'name'.")
@@ -72,46 +94,61 @@ def resolve_contact_name(spoken_name: str) -> str:
         aliases = contact.get("aliases", [])
         if not isinstance(aliases, list) or not all(isinstance(alias, str) for alias in aliases):
             raise ValueError(f"Aliases for WhatsApp contact {canonical!r} must be a list of strings.")
+        phone_value = contact.get("phone", "")
+        if phone_value is None:
+            phone_value = ""
+        if not isinstance(phone_value, str):
+            raise ValueError(f"Phone number for WhatsApp contact {canonical!r} must be a string.")
+        phone = _normalize_phone_number(phone_value)
+        resolved = (canonical, phone)
         for known_name in (canonical, *aliases):
             if not known_name:
                 continue
-            names[known_name.casefold()] = canonical
+            exact_names[known_name.casefold()] = resolved
             normalized = _normalize_contact_name(known_name)
             if normalized:
-                normalized_names[normalized] = canonical
+                normalized_names.setdefault(normalized, []).append(resolved)
             phonetic = _phonetic_contact_name(known_name)
             if phonetic:
-                phonetic_names[phonetic] = canonical
+                phonetic_names.setdefault(phonetic, []).append(resolved)
+            consonant = _consonant_contact_name(known_name)
+            if consonant:
+                consonant_names.setdefault(consonant, []).append(resolved)
 
     lowered = cleaned.casefold()
-    if lowered in names:
-        return names[lowered]
-
-    match = get_close_matches(lowered, list(names), n=1, cutoff=0.65)
-    if match:
-        return names[match[0]]
-
-    normalized = _normalize_contact_name(cleaned)
-    if normalized in normalized_names:
-        return normalized_names[normalized]
+    if lowered in exact_names:
+        return exact_names[lowered]
 
     phonetic = _phonetic_contact_name(cleaned)
-    if phonetic in phonetic_names:
-        return phonetic_names[phonetic]
+    consonant = _consonant_contact_name(cleaned)
+    normalized = _normalize_contact_name(cleaned)
 
-    match = get_close_matches(normalized, list(normalized_names), n=1, cutoff=0.65)
-    if match:
-        return normalized_names[match[0]]
+    for candidate_map, candidate_key in (
+        (phonetic_names, phonetic),
+        (consonant_names, consonant),
+        (normalized_names, normalized),
+    ):
+        matches = candidate_map.get(candidate_key, [])
+        unique_matches = set(matches)
+        if len(unique_matches) == 1:
+            return unique_matches.pop()
 
     if len(normalized) >= 3:
         substring_matches = {
-            canonical
-            for known_name, canonical in normalized_names.items()
+            contact
+            for known_name, contacts in normalized_names.items()
             if normalized in known_name or known_name in normalized
+            for contact in contacts
         }
         if len(substring_matches) == 1:
             return substring_matches.pop()
-    return cleaned
+
+    match = get_close_matches(phonetic, list(phonetic_names), n=1, cutoff=0.60)
+    if match:
+        unique_matches = set(phonetic_names[match[0]])
+        if len(unique_matches) == 1:
+            return unique_matches.pop()
+    return cleaned, ""
 
 
 def parse_whatsapp_command(command: str) -> tuple[str, str] | None:
@@ -136,12 +173,65 @@ def parse_whatsapp_command(command: str) -> tuple[str, str] | None:
     return None
 
 
+def parse_save_whatsapp_contact_command(command: str) -> tuple[str, str] | None:
+    match = re.match(
+        r"^(?:save\s+contact|add\s+whatsapp\s+contact)\s+"
+        r"(?P<name>.+?)\s+(?P<phone>\+?\d[\d\s().-]*)$",
+        command.strip(),
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return None
+    name = _clean_contact_name(match.group("name"))
+    phone = _normalize_phone_number(match.group("phone"))
+    if not name or not phone:
+        return None
+    return name, phone
+
+
 class ComputerAutomation:
     def __init__(self, security: SecurityManager) -> None:
         self.security = security
 
+    def save_whatsapp_contact(self, name: str, phone: str) -> ActionResult:
+        cleaned_name = _clean_contact_name(name)
+        normalized_phone = _normalize_phone_number(phone)
+        if not cleaned_name or not normalized_phone:
+            return ActionResult(success=False, message="A WhatsApp contact name and phone number are required.")
+
+        contacts_path = settings.data_dir / "contacts.json"
+        try:
+            contacts = _load_contacts()
+            matching_contact = next(
+                (
+                    contact
+                    for contact in contacts
+                    if contact["name"].casefold() == cleaned_name.casefold()
+                    or any(
+                        alias.casefold() == cleaned_name.casefold()
+                        for alias in contact.get("aliases", [])
+                    )
+                ),
+                None,
+            )
+            if matching_contact is None:
+                contacts.append({"name": cleaned_name, "aliases": [], "phone": normalized_phone})
+            else:
+                matching_contact["phone"] = normalized_phone
+            contacts_path.write_text(
+                json.dumps(contacts, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            return ActionResult(
+                success=False,
+                message=f"Failed to save WhatsApp contact {cleaned_name}.",
+                error=str(exc),
+            )
+        return ActionResult(success=True, message=f"Saved WhatsApp contact {cleaned_name}.")
+
     async def send_whatsapp_message(self, contact: str, message: str) -> ActionResult:
-        contact = resolve_contact_name(contact)
+        contact, phone = resolve_contact_name(contact)
         message = message.strip()
         if not contact or not message:
             return ActionResult(success=False, message="A WhatsApp contact and message are required.")
@@ -151,10 +241,40 @@ class ComputerAutomation:
 
         def _send() -> None:
             import pyautogui
+            import pygetwindow
             import pyperclip
 
+            def require_whatsapp_foreground() -> None:
+                for _ in range(20):
+                    title = pygetwindow.getActiveWindowTitle() or ""
+                    if "whatsapp" in title.casefold():
+                        return
+                    time.sleep(0.1)
+                raise RuntimeError(
+                    "WhatsApp Desktop is not the active foreground window; message was not sent."
+                )
+
+            def click_message_input() -> None:
+                window = pyautogui.getActiveWindow()
+                if window is None:
+                    raise RuntimeError("WhatsApp message input could not be focused; message was not sent.")
+                pyautogui.click(
+                    window.left + int(window.width * 0.7),
+                    window.top + window.height - 45,
+                )
+
+            if phone:
+                phone_digits = re.sub(r"\D", "", phone)
+                launch_uri = "whatsapp://send?" + urlencode({"phone": phone_digits, "text": message})
+                os.startfile(launch_uri)
+                time.sleep(2.5)
+                require_whatsapp_foreground()
+                pyautogui.press("enter")
+                return
+
             os.startfile("whatsapp:")
-            time.sleep(2.2)
+            time.sleep(2.0)
+            require_whatsapp_foreground()
             pyautogui.press("esc")
             pyautogui.press("esc")
             pyautogui.hotkey("ctrl", "f")
@@ -164,23 +284,21 @@ class ComputerAutomation:
             pyautogui.hotkey("ctrl", "v")
             time.sleep(1.5)
             pyautogui.press("down")
-            time.sleep(0.4)
+            require_whatsapp_foreground()
             pyautogui.press("enter")
-            time.sleep(0.6)
-            window = pyautogui.getActiveWindow()
-            if window is None:
-                raise RuntimeError("WhatsApp Desktop window is not active; message was not pasted.")
-            pyautogui.click(
-                window.left + int(window.width * 0.7),
-                window.top + window.height - 45,
-            )
+            time.sleep(0.7)
+            require_whatsapp_foreground()
+            click_message_input()
             pyperclip.copy(message)
             pyautogui.hotkey("ctrl", "v")
             time.sleep(0.3)
+            require_whatsapp_foreground()
             pyautogui.press("enter")
 
         try:
             await asyncio.to_thread(_send)
+        except RuntimeError as exc:
+            return ActionResult(success=False, message=str(exc), error="WHATSAPP_FOREGROUND_CHECK_FAILED")
         except Exception as exc:
             return ActionResult(
                 success=False,
