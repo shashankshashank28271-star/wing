@@ -1,4 +1,4 @@
-﻿import pytest
+import pytest
 from core.schemas import RiskLevel
 from core.security import SecurityManager
 from modules.file_intelligence import FileIntelligence
@@ -61,6 +61,13 @@ def test_file_intelligence():
 async def test_plugin_architecture():
     loaded = load_all_plugins()
     assert "get_current_datetime" in loaded
+    assert "lookup_word" in loaded
+    assert "play_youtube" in loaded
+    assert "control_android_phone" in loaded
+
     res = await run_plugin_tool("get_current_datetime", {})
     assert res["success"] is True
     assert "date" in res["data"]
+
+    phone_res = await run_plugin_tool("control_android_phone", {"action_type": "open_app", "target": "WhatsApp"})
+    assert phone_res["success"] is True

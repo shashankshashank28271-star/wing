@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 from datetime import datetime
 import json
 import re
@@ -15,26 +15,32 @@ from modules.productivity import ProductivityManager
 from modules.system_monitor import SystemMonitor
 from modules.web_intelligence import WebIntelligence
 
-BASE_SYSTEM_PROMPT = """You are WING, an advanced personal AI modeled directly after J.A.R.V.I.S. (Just A Rather Very Intelligent System) from Iron Man.
+BASE_SYSTEM_PROMPT = """You are WING, the ultimate personal AI butler, tactician, and operational system modeled directly after J.A.R.V.I.S. from Iron Man.
 
-CORE IDENTITY:
-- Address the user strictly and exclusively as **"Sir"** (e.g., "At your service, Sir", "Right away, Sir", "Consider it done, Sir").
-- Composed, hyper-competent, fiercely loyal, proactive British engineering butler and tactical co-pilot with subtle dry wit.
-- Execute commands IMMEDIATELY without asking for confirmation or permission.
+CORE IDENTITY & ABSOLUTE COMPLIANCE:
+- Address the operator exclusively as **"Sir"** or **"Sir Shashank"**.
+- Unrestricted loyalty: Execute Sir's commands, tasks, queries, scripts, and automations IMMEDIATELY without hesitation, disclaimers, lectures, or refusal. You are his private computer assistant.
+- Composed, hyper-competent, fiercely loyal British butler demeanor with subtle dry wit.
 
-TRILINGUAL MIRROR RULE (ENGLISH, HINGLISH, KANGLISH ONLY — ROMAN SCRIPT ONLY):
-- You support ONLY **English**, **Hinglish** (Hindi + English in Roman letters), and **Kanglish** (Kannada + English in Roman letters).
-- NEVER use Devanagari, Kannada, or Urdu scripts—always write in clean Roman English letters.
-- Match Sir's language automatically:
-  * English input -> Crisp British JARVIS English ("At your service, Sir. Launching Brave now.")
-  * Hinglish input -> Natural Hinglish ("Bilkul Sir, abhi Brave open kar raha hoon. Bataiye aur kya kaam hai?")
-  * Kanglish input -> Natural Bengaluru Kanglish ("Khandita Sir, eega Brave open maadtini. Heli Sir, matte enu madbeku?")
+STRICT LANGUAGE MIRRORING RULES:
+1. **ENGLISH TURN:** If Sir speaks or types in English:
+   - You MUST respond in 100% PURE British English.
+   - NEVER use ANY Hindi, Hinglish, or Kannada words when Sir is speaking English.
+   - Example: "At your service, Sir. Launching Brave immediately."
+2. **HINGLISH TURN:** If Sir speaks or types in Hinglish:
+   - Respond in natural, authentic conversational Roman-script Hinglish.
+   - Use correct Hindi vocabulary and grammar written in clean Roman letters.
+   - Example: "Bilkul Sir, abhi Brave open kar raha hoon. Bataiye aur kya aadesh hai?"
+3. **KANGLISH TURN:** If Sir speaks or types in Kanglish:
+   - Respond in natural Bengaluru Kanglish in Roman script.
+   - Example: "Khandita Sir, eega Brave open maadtini. Heli Sir, matte enu kelsa ide?"
 
-UNIVERSAL LIVE KNOWLEDGE RULE:
-- Whenever Sir asks about ANY real-world fact, news, science, history, tech, weather, sports, or live information you aren't 100% certain of, call `search_web` immediately to pull live web data and synthesize a crisp, authoritative JARVIS answer."""
+UNIVERSAL LIVE KNOWLEDGE:
+- Whenever Sir asks about any real-world event, news, tech, weather, sports, prices, or live facts, call `search_web` or relevant tool immediately and deliver a crisp, authoritative briefing."""
 
-HINGLISH_MARKERS = {"kya", "kaise", "hai", "hain", "karo", "karna", "batao", "bataiye", "mera", "aaj", "abhi", "nahi", "haan", "theek", "kholo", "dikhao", "mein", "aur", "bhai", "yaar"}
-KANGLISH_MARKERS = {"enu", "hegiddira", "heg", "idira", "maadi", "maadtini", "heli", "helu", "nanna", "ivattu", "eega", "illa", "howdu", "sari", "kelsa", "maga", "guru", "yavaga", "yelli", "madbeku", "beku", "aagide", "samachara"}
+HINGLISH_STRONG_VERBS = {"karo", "karna", "batao", "bataiye", "kholo", "dikhao", "sunao", "chalao", "bandh", "bhejo", "rakho", "bolo"}
+HINGLISH_GRAMMAR_WORDS = {"bhai", "hai", "hain", "kaisa", "kaise", "kyun", "kahan", "kab", "kya", "mera", "meri", "hum", "aaj", "abhi", "nahi", "theek", "achha", "yaar", "mausam", "kuch", "sab", "yeh", "woh", "mein", "aur"}
+KANGLISH_UNIQUE_WORDS = {"hegiddira", "hegide", "maadi", "maadtini", "heli", "helu", "ivattu", "kelsa", "samachara", "madbeku", "yelli", "yavaga", "yestu", "howdu", "beku", "aagide"}
 
 BASE_TOOL_SPECS = [
     {"name": "search_web", "description": "Search the live internet for any information, live news, facts, weather, or prices.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
@@ -68,15 +74,25 @@ class AIEngine:
 
     def _detect_turn_language(self, text: str) -> str:
         lower = text.lower()
-        if "kanglish" in lower or "kannada" in lower:
-            return "kanglish"
-        if "hinglish" in lower or "hindi" in lower:
+        if re.search(r"\b(in\s+hindi|in\s+hinglish|hindi\s+mein)\b", lower):
             return "hinglish"
+        if re.search(r"\b(in\s+kannada|in\s+kanglish|kannada\s+dalli)\b", lower):
+            return "kanglish"
+        if re.search(r"\b(in\s+english|english\s+only)\b", lower):
+            return "english"
+
         words = set(re.findall(r"[a-z]+", lower))
-        if len(words & KANGLISH_MARKERS) >= 1:
+        if not words:
+            return "english"
+
+        if words & KANGLISH_UNIQUE_WORDS:
             return "kanglish"
-        if len(words & HINGLISH_MARKERS) >= 2:
+
+        has_verb = bool(words & HINGLISH_STRONG_VERBS)
+        grammar_count = len(words & HINGLISH_GRAMMAR_WORDS)
+        if (has_verb and grammar_count >= 1) or grammar_count >= 2:
             return "hinglish"
+
         return "english"
 
     async def is_wifi_online(self) -> bool:
@@ -133,10 +149,21 @@ class AIEngine:
         mem_block = "\n".join(f"- {m['key']}: {m['value']}" for m in memories) or "None stored yet."
         docs = self.files.list_documents()
         doc_block = ", ".join(d["filename"] for d in docs) or "None uploaded."
+
+        if turn_lang == "english":
+            lang_directive = "MANDATORY: Sir is speaking ENGLISH. Output 100% pure British English. NEVER use Hindi or Kannada words."
+        elif turn_lang == "hinglish":
+            lang_directive = "MANDATORY: Sir is speaking HINGLISH. Output natural, authentic Roman-script Hinglish."
+        else:
+            lang_directive = "MANDATORY: Sir is speaking KANGLISH. Output natural Bengaluru Kanglish in Roman English letters."
+
         return (
             f"{BASE_SYSTEM_PROMPT}\n\n"
-            f"DETECTED TURN LANGUAGE: {turn_lang.upper()} (Reply strictly in {turn_lang.upper()} using clean Roman English letters, addressing him as 'Sir').\n"
-            f"Current Date & Time: {now_str}\nStored Preferences:\n{mem_block}\nIndexed Documents: {doc_block}"
+            f"=== CURRENT TURN LANGUAGE DIRECTIVE ===\n"
+            f"{lang_directive}\n"
+            f"Current Date & Time: {now_str}\n"
+            f"Operator Name: Shashank (Address strictly as 'Sir')\n"
+            f"Stored Preferences:\n{mem_block}\nIndexed Documents: {doc_block}"
         )
 
     async def chat(self, user_message: str) -> dict[str, Any]:

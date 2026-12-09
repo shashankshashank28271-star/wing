@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 from datetime import datetime
 import subprocess
 import webbrowser
@@ -61,13 +61,28 @@ class ComputerAutomation:
         clean_url = url if url.startswith(("http://", "https://")) else f"https://{url}"
         approved = await self.security.authorize(
             action="open_website",
-            description=f"Open URL in default browser: {clean_url}",
+            description=f"Open URL in browser: {clean_url}",
             risk=RiskLevel.CONFIRM,
             parameters={"url": clean_url},
         )
         if not approved:
             return ActionResult(success=False, message="Browser navigation denied by Sir.")
-        await asyncio.to_thread(webbrowser.open, clean_url)
+
+        # Try launching via preferred browser candidates first
+        pref = settings.preferred_browser.lower()
+        candidates = settings.allowed_apps.get(pref, settings.allowed_apps.get("browser", []))
+        opened = False
+        for cmd in candidates:
+            try:
+                subprocess.Popen([cmd, clean_url], shell=False)
+                opened = True
+                break
+            except Exception:
+                continue
+
+        if not opened:
+            await asyncio.to_thread(webbrowser.open, clean_url)
+
         return ActionResult(success=True, message=f"Opened {clean_url} in browser.")
 
     async def take_screenshot(self) -> ActionResult:

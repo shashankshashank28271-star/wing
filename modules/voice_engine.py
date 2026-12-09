@@ -1,4 +1,4 @@
-﻿import base64
+import base64
 import re
 import edge_tts
 from openai import AsyncOpenAI
@@ -7,8 +7,9 @@ from core.schemas import ActionResult
 
 
 class VoiceEngine:
-    ENGLISH_VOICE = "en-GB-RyanNeural"      # British Male (JARVIS)
-    INDIAN_VOICE = "hi-IN-MadhurNeural"     # Indian Male (Accurate Hinglish & Kanglish pronunciation)
+    ENGLISH_VOICE = "en-GB-RyanNeural"      # British Male (WING JARVIS)
+    INDIAN_VOICE = "hi-IN-MadhurNeural"     # Indian Male (Accurate Hinglish)
+    KANNADA_VOICE = "kn-IN-GaganNeural"     # Kannada Male (Accurate Kanglish)
     STT_MODEL = "whisper-large-v3"
     NORMALIZER_MODEL = "openai/gpt-oss-20b"
 
@@ -89,7 +90,12 @@ class VoiceEngine:
             return ActionResult(success=False, message="Empty text for TTS.")
 
         lang = str(language).lower()
-        selected_voice = self.INDIAN_VOICE if lang in ("hinglish", "kanglish") else self.ENGLISH_VOICE
+        if lang == "kanglish":
+            selected_voice = self.KANNADA_VOICE
+        elif lang == "hinglish":
+            selected_voice = self.INDIAN_VOICE
+        else:
+            selected_voice = self.ENGLISH_VOICE
 
         for _ in range(2):
             try:

@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 import os
 from ddgs import DDGS
 import httpx

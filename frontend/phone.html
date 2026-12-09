@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>WING • Tactical Phone Co-Pilot</title>
+  <meta name="theme-color" content="#030810">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="manifest" href="/static/manifest.json">
+  <link rel="apple-touch-icon" href="/static/icon-192.png">
+  <link rel="icon" href="/static/icon-192.png">
+  <style>
+    :root {
+      --bg: #030810;
+      --card: rgba(8, 20, 36, 0.85);
+      --border: rgba(0, 229, 255, 0.25);
+      --cyan: #00e5ff;
+      --green: #00ffa3;
+      --red: #ff3366;
+      --gold: #ffd700;
+      --text: #e0f7fa;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background: var(--bg); color: var(--text); min-height: 100vh; display: flex; flex-direction: column; overflow-x: hidden; }
+
+    header { padding: 16px 20px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border); background: rgba(3, 8, 16, 0.95); backdrop-filter: blur(10px); position: sticky; top: 0; z-index: 100; }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .reactor-mini { width: 22px; height: 22px; border-radius: 50%; border: 2px solid var(--cyan); box-shadow: 0 0 10px var(--cyan); animation: pulse 2s infinite; }
+    .title { font-size: 1.1rem; font-weight: 700; letter-spacing: 2px; color: var(--cyan); }
+    .operator { font-size: 0.72rem; color: #80deea; text-transform: uppercase; letter-spacing: 1px; }
+
+    #chat-container { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+    .msg { max-width: 85%; padding: 12px 16px; border-radius: 14px; font-size: 0.95rem; line-height: 1.45; word-wrap: break-word; }
+    .msg.user { align-self: flex-end; background: #005b82; color: #fff; border-bottom-right-radius: 4px; }
+    .msg.wing { align-self: flex-start; background: var(--card); border: 1px solid var(--border); border-bottom-left-radius: 4px; box-shadow: 0 4px 14px rgba(0, 229, 255, 0.1); }
+    .msg-meta { font-size: 0.68rem; color: #80deea; margin-bottom: 4px; text-transform: uppercase; letter-spacing: 1px; }
+
+    .quick-actions { display: flex; gap: 8px; padding: 10px 16px; overflow-x: auto; scrollbar-width: none; background: rgba(0,0,0,0.3); border-top: 1px solid rgba(0,229,255,0.1); }
+    .quick-actions::-webkit-scrollbar { display: none; }
+    .btn-chip { background: rgba(0, 229, 255, 0.08); border: 1px solid var(--border); color: #b2ebf2; border-radius: 20px; padding: 6px 14px; font-size: 0.8rem; white-space: nowrap; cursor: pointer; }
+    .btn-chip:active { background: var(--cyan); color: #000; }
+
+    .controls-panel { padding: 14px 16px 20px; background: rgba(4, 12, 22, 0.98); border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 12px; }
+    .input-row { display: flex; gap: 10px; align-items: center; }
+    input[type="text"] { flex: 1; background: rgba(0, 229, 255, 0.05); border: 1px solid var(--border); border-radius: 24px; padding: 12px 18px; color: #fff; font-size: 0.95rem; outline: none; }
+    input[type="text"]:focus { border-color: var(--cyan); box-shadow: 0 0 10px rgba(0, 229, 255, 0.3); }
+
+    .mic-btn { width: 52px; height: 52px; border-radius: 50%; border: 2px solid var(--cyan); background: rgba(0, 229, 255, 0.12); color: var(--cyan); display: flex; align-items: center; justify-content: center; font-size: 1.4rem; cursor: pointer; transition: all 0.2s; box-shadow: 0 0 15px rgba(0, 229, 255, 0.2); }
+    .mic-btn.recording { background: var(--red); border-color: #ff99bb; color: #fff; animation: glow-red 1s infinite alternate; }
+
+    @keyframes pulse { 0%, 100% { opacity: 0.7; transform: scale(0.96); } 50% { opacity: 1; transform: scale(1.05); } }
+    @keyframes glow-red { from { box-shadow: 0 0 10px #ff3366; } to { box-shadow: 0 0 25px #ff3366; } }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="brand">
+      <div class="reactor-mini"></div>
+      <div>
+        <div class="title">WING REMOTE</div>
+        <div class="operator">Sir Shashank • Dual Control</div>
+      </div>
+    </div>
+    <div id="status-badge" style="font-size: 0.75rem; color: var(--green);">ONLINE</div>
+  </header>
+
+  <div id="chat-container">
+    <div class="msg wing">
+      <div class="msg-meta">WING TACTICAL AI</div>
+      At your service on your phone, Sir Shashank. You have full bidirectional control over your laptop and phone. Tap the microphone or type below.
+    </div>
+  </div>
+
+  <div class="quick-actions">
+    <button class="btn-chip" onclick="sendCmd('System status')">📊 Laptop Telemetry</button>
+    <button class="btn-chip" onclick="sendCmd('Play interstellar theme on youtube')">🎵 Play YouTube</button>
+    <button class="btn-chip" onclick="sendCmd('Aaj ka top news batao')">📰 Live News</button>
+    <button class="btn-chip" onclick="sendCmd('Lock laptop screen')">🔒 Lock Laptop</button>
+    <button class="btn-chip" onclick="sendCmd('Put laptop to sleep')">💤 Sleep Laptop</button>
+  </div>
+
+  <div class="controls-panel">
+    <div class="input-row">
+      <input type="text" id="text-input" placeholder="Command WING or ask anything..." onkeydown="if(event.key==='Enter') submitText()">
+      <button id="mic-btn" class="mic-btn" onclick="togglePhoneMic()">🎤</button>
+    </div>
+  </div>
+
+  <audio id="tts-player" style="display:none;"></audio>
+
+  <script>
+    const chatContainer = document.getElementById('chat-container');
+    const textInput = document.getElementById('text-input');
+    const micBtn = document.getElementById('mic-btn');
+    const ttsPlayer = document.getElementById('tts-player');
+
+    let mediaRecorder = null;
+    let audioChunks = [];
+    let isRecording = false;
+
+    function addMessage(role, text) {
+      const msg = document.createElement('div');
+      msg.className = `msg ${role}`;
+      const meta = document.createElement('div');
+      meta.className = 'msg-meta';
+      meta.textContent = role === 'user' ? 'SIR SHASHANK' : 'WING JARVIS';
+      msg.appendChild(meta);
+
+      const content = document.createElement('div');
+      content.textContent = text;
+      msg.appendChild(content);
+
+      chatContainer.appendChild(msg);
+      chatContainer.scrollTop = chatContainer.scrollHeight;
+    }
+
+    async function sendCmd(text) {
+      if (!text || !text.trim()) return;
+      addMessage('user', text);
+
+      try {
+        const resp = await fetch('/api/phone/command', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message: text })
+        });
+        const data = await resp.json();
+        addMessage('wing', data.reply);
+
+        if (data.audio_base64) {
+          ttsPlayer.src = `data:audio/mpeg;base64,${data.audio_base64}`;
+          ttsPlayer.play().catch(e => console.log('Audio autoplay prevented:', e));
+        }
+      } catch (err) {
+        addMessage('wing', `Command execution error: ${err.message}`);
+      }
+    }
+
+    function submitText() {
+      const txt = textInput.value.trim();
+      if (!txt) return;
+      textInput.value = '';
+      sendCmd(txt);
+    }
+
+    async function togglePhoneMic() {
+      if (!isRecording) {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          mediaRecorder = new MediaRecorder(stream);
+          audioChunks = [];
+
+          mediaRecorder.ondataavailable = e => { if (e.data.size > 0) audioChunks.push(e.data); };
+          mediaRecorder.onstop = async () => {
+            micBtn.classList.remove('recording');
+            micBtn.textContent = '⏳';
+            const blob = new Blob(audioChunks, { type: 'audio/webm' });
+            const formData = new FormData();
+            formData.append('audio', blob, 'phone_speech.webm');
+            formData.append('language', 'auto');
+
+            try {
+              const sttResp = await fetch('/api/stt', { method: 'POST', body: formData });
+              const sttData = await sttResp.json();
+              micBtn.textContent = '🎤';
+              if (sttData.success && sttData.data?.text) {
+                sendCmd(sttData.data.text);
+              } else {
+                addMessage('wing', "I couldn't hear speech clearly. Please tap mic and speak again, Sir.");
+              }
+            } catch (err) {
+              micBtn.textContent = '🎤';
+              addMessage('wing', `STT error: ${err.message}`);
+            }
+          };
+
+          mediaRecorder.start();
+          isRecording = true;
+          micBtn.classList.add('recording');
+          micBtn.textContent = '⏹️';
+        } catch (err) {
+          alert("Microphone permission denied on phone: " + err.message);
+        }
+      } else {
+        mediaRecorder.stop();
+        isRecording = false;
+      }
+    }
+
+    // Auto-enter fullscreen on first tap to eliminate all browser bars
+    function enterAppFullscreen() {
+      if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+        document.documentElement.requestFullscreen().catch(() => {});
+      }
+    }
+    document.addEventListener('click', enterAppFullscreen, { once: true });
+    document.addEventListener('touchstart', enterAppFullscreen, { once: true });
+
+    // Register Service Worker for PWA
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/static/sw.js').catch(err => console.log('SW reg fail:', err));
+    }
+
+    // Prompt user to Install App on Phone
+    let deferredPrompt;
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      deferredPrompt = e;
+      const installBtn = document.createElement('button');
+      installBtn.className = 'btn-chip';
+      installBtn.style.borderColor = 'var(--gold)';
+      installBtn.style.color = 'var(--gold)';
+      installBtn.textContent = '📲 Install WING to Phone';
+      installBtn.onclick = async () => {
+        if (deferredPrompt) {
+          deferredPrompt.prompt();
+          const { outcome } = await deferredPrompt.userChoice;
+          if (outcome === 'accepted') installBtn.remove();
+          deferredPrompt = null;
+        }
+      };
+      document.querySelector('.quick-actions').prepend(installBtn);
+    });
+  </script>
+</body>
+</html>

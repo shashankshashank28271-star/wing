@@ -73,6 +73,11 @@ async def serve_hud():
     return FileResponse(str(BASE_DIR / "frontend" / "index.html"))
 
 
+@app.get("/phone")
+async def serve_phone():
+    return FileResponse(str(BASE_DIR / "frontend" / "phone.html"))
+
+
 @app.get("/api/bootstrap")
 async def get_bootstrap_state():
     return {

@@ -1,4 +1,4 @@
-﻿import platform
+import platform
 import time
 from typing import Any
 import psutil

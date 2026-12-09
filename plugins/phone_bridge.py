@@ -1,7 +1,8 @@
-﻿import json
+import json
 from pathlib import Path
 from config import settings
 from core.schemas import ActionResult
+from modules.plugin_loader import wing_tool
 
 PHONE_QUEUE_FILE = settings.data_dir / "phone_actions.json"
 
@@ -19,13 +20,13 @@ def _queue_phone_action(action_type: str, target: str, extra: str = "") -> dict:
     return cmd
 
 
-TOOL_SPEC = {
-    "name": "control_android_phone",
-    "description": (
+@wing_tool(
+    name="control_android_phone",
+    description=(
         "Control Sir's Android phone remotely or directly: open any mobile app (WhatsApp, YouTube, Instagram, Spotify, Maps, Camera, Settings), "
         "make a phone call, send a WhatsApp message, toggle Wi-Fi/Bluetooth/Flashlight/DND, or set an alarm."
     ),
-    "parameters": {
+    parameters={
         "type": "object",
         "properties": {
             "action_type": {
@@ -44,13 +45,8 @@ TOOL_SPEC = {
         },
         "required": ["action_type", "target"],
     },
-}
-
-
-async def run(args: dict) -> dict:
-    action_type = args.get("action_type", "open_app")
-    target = args.get("target", "")
-    extra = args.get("extra", "")
+)
+async def control_android_phone(action_type: str = "open_app", target: str = "", extra: str = "") -> dict:
     cmd = _queue_phone_action(action_type, target, extra)
     res = ActionResult(
         success=True,
