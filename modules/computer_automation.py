@@ -38,6 +38,8 @@ def _phonetic_contact_name(name: str) -> str:
     for spelling, sound in (("ph", "f"), ("th", "t"), ("kh", "k")):
         normalized = normalized.replace(spelling, sound)
     normalized = normalized.replace("h", "")
+    for spelling, sound in (("aa", "a"), ("ee", "i"), ("oo", "u")):
+        normalized = normalized.replace(spelling, sound)
     return re.sub(r"(.)\1+", r"\1", normalized)
 
 
@@ -143,7 +145,7 @@ def resolve_contact_name(raw_name: str) -> tuple[str, str]:
         if len(substring_matches) == 1:
             return substring_matches.pop()
 
-    match = get_close_matches(phonetic, list(phonetic_names), n=1, cutoff=0.60)
+    match = get_close_matches(phonetic, list(phonetic_names), n=1, cutoff=0.58)
     if match:
         unique_matches = set(phonetic_names[match[0]])
         if len(unique_matches) == 1:
@@ -151,26 +153,218 @@ def resolve_contact_name(raw_name: str) -> tuple[str, str]:
     return cleaned, ""
 
 
+def _strip_command_fillers(value: str) -> str:
+    value = re.sub(r"^(?:(?:bro|please|kindly|hey|wing)\b[\s,:-]*)+", "", value, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", value).strip(" \t\r\n.,!?")
+
+
+def _clean_whatsapp_message(message: str) -> str:
+    message = message.lstrip()
+    message = re.sub(
+        r"^(?:(?:that|saying|say|to|him|her|them|msg|message)\b[\s,:-]*)+",
+        "",
+        message,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r"\s+", " ", message).strip(" \t\r\n.,!?")
+
+
+def _known_contact_prefix(text: str) -> tuple[str, str] | None:
+    lowered = text.casefold()
+    matches: list[tuple[str, str]] = []
+    for contact in _load_contacts():
+        aliases = [contact["name"], *contact.get("aliases", [])]
+        for alias in aliases:
+            candidate = _clean_contact_name(alias)
+            if lowered == candidate.casefold() or lowered.startswith(candidate.casefold() + " "):
+                matches.append((candidate, text[len(candidate):].strip()))
+    if not matches:
+        return None
+    return max(matches, key=lambda match: len(match[0]))
+
+
+def _split_contact_message(text: str) -> tuple[str, str] | None:
+    text = _strip_command_fillers(text)
+    if not text:
+        return None
+
+    action = re.search(r"\b(?:text|message|msg|send|tell|say)\b", text, flags=re.IGNORECASE)
+    if action and action.start() > 0:
+        contact = text[:action.start()].strip()
+        message = _clean_whatsapp_message(text[action.end():])
+        if contact and message:
+            return contact, message
+
+    known_prefix = _known_contact_prefix(text)
+    if known_prefix:
+        contact, remainder = known_prefix
+    else:
+        pieces = text.split(maxsplit=1)
+        if len(pieces) != 2:
+            return None
+        contact, remainder = pieces
+
+    message = _clean_whatsapp_message(remainder)
+    if contact and message:
+        return contact, message
+    return None
+
+
 def parse_whatsapp_command(command: str) -> tuple[str, str] | None:
+    command = _strip_command_fillers(command)
+    if not command:
+        return None
+
     patterns = (
         r"^(?:(?:open|launch|start)\s+)?whatsapp\s+(?:and\s+)?search\s+"
-        r"(?P<contact>.+?)\s+(?:and\s+)?(?:text|message|send)"
+        r"(?P<contact>.+?)\s+(?:and\s+)?(?:text|message|msg|send)"
         r"(?:\s+(?:him|her|them))?(?:\s+to)?\s+(?P<message>.+)$",
-        r"^(?:text|message|send)\s+(?P<contact>.+?)\s+(?:in|on)\s+"
-        r"whatsapp(?:\s+(?:that|to))?\s+(?P<message>.+)$",
+        r"^(?:text|message|msg|send)(?:\s+msg)?\s+(?:to\s+)?"
+        r"(?P<contact>.+?)\s+(?:in|on)\s+(?:whatsapp|wp)"
+        r"(?:\s+(?:that|to|saying|say))?\s+(?P<message>.+)$",
         r"^(?:open\s+)?whatsapp\s+(?P<contact>.+?)\s+(?:and\s+)?"
-        r"(?:text|message|send)(?:\s+(?:him|her|them))?"
+        r"(?:text|message|msg|send)(?:\s+(?:him|her|them))?"
         r"(?:\s+to)?\s+(?P<message>.+)$",
-        r"^whatsapp\s+(?P<contact>\S+)\s+(?P<message>.+)$",
     )
     for pattern in patterns:
-        match = re.match(pattern, command.strip(), flags=re.IGNORECASE)
+        match = re.match(pattern, command, flags=re.IGNORECASE)
         if match:
-            contact = match.group("contact").strip()
-            message = match.group("message").strip()
+            contact = _clean_contact_name(match.group("contact"))
+            message = _clean_whatsapp_message(match.group("message"))
             if contact and message:
                 return contact, message
+
+    whatsapp_prefix = re.match(r"^(?:open\s+)?(?:whatsapp|wp)\s+(.+)$", command, flags=re.IGNORECASE)
+    if whatsapp_prefix:
+        return _split_contact_message(whatsapp_prefix.group(1))
+
+    action_prefix = re.match(
+        r"^(?:text|message|msg|send)(?:\s+msg)?\s+(?:to\s+)?(.+)$",
+        command,
+        flags=re.IGNORECASE,
+    )
+    if action_prefix:
+        return _split_contact_message(action_prefix.group(1))
     return None
+
+
+class WhatsAppTargetVerificationError(RuntimeError):
+    pass
+
+
+def _whatsapp_abort_message(contact: str) -> str:
+    return f"Aborted: Could not verify chat header for {contact} in WhatsApp, Sir."
+
+
+def _control_name(control: Any) -> str:
+    return str(getattr(getattr(control, "element_info", None), "name", "") or "")
+
+
+def _control_bounds(control: Any) -> tuple[int, int, int, int]:
+    rect = control.rectangle()
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+def _window_size(window: Any) -> tuple[int, int, int, int]:
+    rect = window.rectangle()
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+def _get_whatsapp_window(desktop: Any, active_title: str) -> Any:
+    candidates = [
+        window
+        for window in desktop.windows()
+        if "whatsapp" in window.window_text().casefold()
+    ]
+    exact_active = [
+        window
+        for window in candidates
+        if window.window_text().casefold() == active_title.casefold()
+    ]
+    if len(exact_active) == 1:
+        return exact_active[0]
+    if len(candidates) == 1:
+        return candidates[0]
+    raise RuntimeError("Could not uniquely identify the active WhatsApp Desktop window.")
+
+
+def _find_edit_control(window: Any, purpose: str) -> Any:
+    edits = window.descendants(control_type="Edit")
+    keywords = ("search", "find") if purpose == "search" else ("message", "compose")
+    named = []
+    for edit in edits:
+        info = getattr(edit, "element_info", None)
+        identity = " ".join(
+            (
+                _control_name(edit),
+                str(getattr(info, "automation_id", "") or ""),
+            )
+        ).casefold()
+        if any(keyword in identity for keyword in keywords):
+            named.append(edit)
+    if len(named) == 1:
+        return named[0]
+
+    left, top, right, bottom = _window_size(window)
+    width = right - left
+    height = bottom - top
+    if purpose == "search":
+        spatial = [
+            edit
+            for edit in edits
+            if _control_bounds(edit)[0] < left + width * 0.4
+            and _control_bounds(edit)[1] < top + height * 0.35
+        ]
+    else:
+        spatial = [
+            edit
+            for edit in edits
+            if _control_bounds(edit)[0] > left + width * 0.2
+            and _control_bounds(edit)[1] > top + height * 0.6
+        ]
+    if len(spatial) == 1:
+        return spatial[0]
+    raise RuntimeError(f"Could not uniquely identify the WhatsApp {purpose} control.")
+
+
+def _find_contact_list_item(window: Any, contact: str) -> Any:
+    target = _normalize_contact_name(contact)
+    items = window.descendants(control_type="ListItem")
+    exact = [
+        item
+        for item in items
+        if _normalize_contact_name(_control_name(item)) == target
+    ]
+    if len(exact) == 1:
+        return exact[0]
+
+    matching = [
+        item
+        for item in items
+        if target and target in _normalize_contact_name(_control_name(item))
+    ]
+    if len(matching) == 1:
+        return matching[0]
+    return None
+
+
+def _chat_header_matches(window: Any, contact: str) -> bool:
+    target = _normalize_contact_name(contact)
+    left, top, right, bottom = _window_size(window)
+    header_left = left + int((right - left) * 0.25)
+    header_bottom = top + int((bottom - top) * 0.28)
+    for control in window.descendants():
+        info = getattr(control, "element_info", None)
+        control_type = str(getattr(info, "control_type", "") or "")
+        if control_type not in {"Text", "Button", "TabItem", "Pane"}:
+            continue
+        name = _normalize_contact_name(_control_name(control))
+        if not target or target not in name:
+            continue
+        control_left, control_top, _, _ = _control_bounds(control)
+        if control_left >= header_left and control_top <= header_bottom:
+            return True
+    return False
 
 
 def parse_save_whatsapp_contact_command(command: str) -> tuple[str, str] | None:
@@ -242,7 +436,7 @@ class ComputerAutomation:
         def _send() -> None:
             import pyautogui
             import pygetwindow
-            import pyperclip
+            from pywinauto import Desktop
 
             def require_whatsapp_foreground() -> None:
                 for _ in range(20):
@@ -254,20 +448,33 @@ class ComputerAutomation:
                     "WhatsApp Desktop is not the active foreground window; message was not sent."
                 )
 
-            def click_message_input() -> None:
-                window = pyautogui.getActiveWindow()
-                if window is None:
-                    raise RuntimeError("WhatsApp message input could not be focused; message was not sent.")
-                pyautogui.click(
-                    window.left + int(window.width * 0.7),
-                    window.top + window.height - 45,
-                )
+            def whatsapp_window(desktop: Any) -> Any:
+                active_title = pygetwindow.getActiveWindowTitle() or ""
+                if "whatsapp" not in active_title.casefold():
+                    raise RuntimeError(
+                        "WhatsApp Desktop is not the active foreground window; message was not sent."
+                    )
+                return _get_whatsapp_window(desktop, active_title)
+
+            def require_verified_header(window: Any) -> None:
+                if not _chat_header_matches(window, contact):
+                    raise WhatsAppTargetVerificationError(_whatsapp_abort_message(contact))
 
             if phone:
                 phone_digits = re.sub(r"\D", "", phone)
+                target_uri = "whatsapp://send?" + urlencode({"phone": phone_digits})
+                os.startfile(target_uri)
+                time.sleep(2.5)
+                require_whatsapp_foreground()
+                window = whatsapp_window(Desktop(backend="uia"))
+                require_verified_header(window)
+
                 launch_uri = "whatsapp://send?" + urlencode({"phone": phone_digits, "text": message})
                 os.startfile(launch_uri)
                 time.sleep(2.5)
+                require_whatsapp_foreground()
+                window = whatsapp_window(Desktop(backend="uia"))
+                require_verified_header(window)
                 require_whatsapp_foreground()
                 pyautogui.press("enter")
                 return
@@ -275,20 +482,24 @@ class ComputerAutomation:
             os.startfile("whatsapp:")
             time.sleep(2.0)
             require_whatsapp_foreground()
-            pyautogui.press("esc")
-            pyautogui.press("esc")
-            pyautogui.hotkey("ctrl", "f")
-            pyautogui.hotkey("ctrl", "a")
-            pyautogui.press("backspace")
-            pyperclip.copy(contact)
-            pyautogui.hotkey("ctrl", "v")
+            desktop = Desktop(backend="uia")
+            window = whatsapp_window(desktop)
+            search_edit = _find_edit_control(window, "search")
+            search_edit.click_input()
+            search_edit.set_edit_text("")
+            search_edit.set_edit_text(contact)
             time.sleep(1.5)
-            pyautogui.press("down")
             require_whatsapp_foreground()
-            pyautogui.press("enter")
+            contact_item = _find_contact_list_item(window, contact)
+            if contact_item is None:
+                raise WhatsAppTargetVerificationError(_whatsapp_abort_message(contact))
+            contact_item.click_input()
             time.sleep(0.7)
             require_whatsapp_foreground()
-            click_message_input()
+            require_verified_header(window)
+            message_edit = _find_edit_control(window, "message")
+            message_edit.click_input()
+            import pyperclip
             pyperclip.copy(message)
             pyautogui.hotkey("ctrl", "v")
             time.sleep(0.3)
@@ -297,6 +508,12 @@ class ComputerAutomation:
 
         try:
             await asyncio.to_thread(_send)
+        except WhatsAppTargetVerificationError as exc:
+            return ActionResult(
+                success=False,
+                message=str(exc),
+                error="WHATSAPP_TARGET_UNVERIFIED",
+            )
         except RuntimeError as exc:
             return ActionResult(success=False, message=str(exc), error="WHATSAPP_FOREGROUND_CHECK_FAILED")
         except Exception as exc:

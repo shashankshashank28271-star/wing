@@ -31,6 +31,73 @@ from modules.productivity import ProductivityManager
 from modules.system_monitor import SystemMonitor
 
 
+def _install_fake_whatsapp_uia(monkeypatch, events, header_name="Yashas", update_header=True):
+    class FakeControl:
+        def __init__(self, name, control_type, bounds, on_click=None):
+            self.element_info = SimpleNamespace(
+                name=name,
+                control_type=control_type,
+                automation_id=name.casefold(),
+            )
+            self._bounds = bounds
+            self._on_click = on_click
+
+        def rectangle(self):
+            return SimpleNamespace(
+                left=self._bounds[0],
+                top=self._bounds[1],
+                right=self._bounds[2],
+                bottom=self._bounds[3],
+            )
+
+        def click_input(self):
+            events.append(("uia_click", self.element_info.control_type, self.element_info.name))
+            if self._on_click:
+                self._on_click()
+
+        def set_edit_text(self, text):
+            events.append(("uia_set", self.element_info.name, text))
+
+    class FakeWindow:
+        def __init__(self):
+            self.header = FakeControl(header_name, "Text", (400, 60, 600, 100))
+            self.search = FakeControl("Search", "Edit", (40, 100, 300, 140))
+            self.message = FakeControl("Message", "Edit", (400, 700, 950, 760))
+            self.items = []
+            for name in ("Yashas", "Sandhya"):
+                item = FakeControl(
+                    name,
+                    "ListItem",
+                    (40, 150, 300, 190),
+                    on_click=lambda selected=name: setattr(self.header, "element_info", SimpleNamespace(
+                        name=selected if update_header else header_name,
+                        control_type="Text",
+                    )),
+                )
+                self.items.append(item)
+
+        def window_text(self):
+            return "WhatsApp"
+
+        def rectangle(self):
+            return SimpleNamespace(left=0, top=0, right=1000, bottom=800)
+
+        def descendants(self, control_type=None):
+            if control_type == "Edit":
+                return [self.search, self.message]
+            if control_type == "ListItem":
+                return self.items
+            if control_type is None:
+                return [self.header, *self.items, self.search, self.message]
+            return []
+
+    window = FakeWindow()
+    pywinauto = ModuleType("pywinauto")
+    pywinauto.Desktop = lambda backend: SimpleNamespace(windows=lambda: [window])
+    monkeypatch.setitem(sys.modules, "pywinauto", pywinauto)
+    return window
+
+
 def test_system_telemetry():
     mon = SystemMonitor()
     data = mon.get_telemetry()
@@ -174,18 +241,18 @@ async def test_ai_engine_saves_whatsapp_contact_without_provider(tmp_path, monke
 
 
 @pytest.mark.asyncio
-async def test_whatsapp_direct_command_parses_contact_and_message(monkeypatch):
+async def test_whatsapp_direct_command_uses_uia_contact_and_header_verification(monkeypatch, tmp_path):
+    monkeypatch.setattr(computer_automation.settings, "data_dir", tmp_path)
     events = []
     clipboard = ModuleType("pyperclip")
     clipboard.copy = lambda text: events.append(("copy", text))
     gui = ModuleType("pyautogui")
     gui.hotkey = lambda *keys: events.append(("hotkey", *keys))
     gui.press = lambda key: events.append(("press", key))
-    gui.getActiveWindow = lambda: SimpleNamespace(left=10, top=20, width=1000, height=800)
-    gui.click = lambda *point: events.append(("click", *point))
     window_tools = ModuleType("pygetwindow")
     window_tools.getActiveWindowTitle = lambda: "WhatsApp"
 
+    _install_fake_whatsapp_uia(monkeypatch, events)
     monkeypatch.setitem(sys.modules, "pyperclip", clipboard)
     monkeypatch.setitem(sys.modules, "pyautogui", gui)
     monkeypatch.setitem(sys.modules, "pygetwindow", window_tools)
@@ -208,18 +275,13 @@ async def test_whatsapp_direct_command_parses_contact_and_message(monkeypatch):
     assert events == [
         ("start", "whatsapp:"),
         ("sleep", 2.0),
-        ("press", "esc"),
-        ("press", "esc"),
-        ("hotkey", "ctrl", "f"),
-        ("hotkey", "ctrl", "a"),
-        ("press", "backspace"),
-        ("copy", "Yashas"),
-        ("hotkey", "ctrl", "v"),
+        ("uia_click", "Edit", "Search"),
+        ("uia_set", "Search", ""),
+        ("uia_set", "Search", "Yashas"),
         ("sleep", 1.5),
-        ("press", "down"),
-        ("press", "enter"),
+        ("uia_click", "ListItem", "Yashas"),
         ("sleep", 0.7),
-        ("click", 710, 775),
+        ("uia_click", "Edit", "Message"),
         ("copy", "come minecraft"),
         ("hotkey", "ctrl", "v"),
         ("sleep", 0.3),
@@ -243,6 +305,7 @@ async def test_whatsapp_direct_phone_link_uses_saved_number(monkeypatch, tmp_pat
     window_tools.getActiveWindowTitle = lambda: "WhatsApp"
     clipboard = ModuleType("pyperclip")
     clipboard.copy = lambda text: events.append(("copy", text))
+    _install_fake_whatsapp_uia(monkeypatch, events)
     monkeypatch.setitem(sys.modules, "pyautogui", gui)
     monkeypatch.setitem(sys.modules, "pygetwindow", window_tools)
     monkeypatch.setitem(sys.modules, "pyperclip", clipboard)
@@ -259,7 +322,9 @@ async def test_whatsapp_direct_phone_link_uses_saved_number(monkeypatch, tmp_pat
 
     assert result.success is True
     assert result.message == "Sent WhatsApp message to Yashas: Hi, Sandhya!, Sir."
-    launch_uri = next(event[1] for event in events if event[0] == "start")
+    launch_uris = [event[1] for event in events if event[0] == "start"]
+    assert parse_qs(urlparse(launch_uris[0]).query) == {"phone": ["919876543210"]}
+    launch_uri = launch_uris[1]
     parsed_uri = urlparse(launch_uri)
     assert parsed_uri.scheme == "whatsapp"
     assert parsed_uri.netloc == "send"
@@ -268,6 +333,8 @@ async def test_whatsapp_direct_phone_link_uses_saved_number(monkeypatch, tmp_pat
         "text": ["Hi, Sandhya!"],
     }
     assert events == [
+        ("start", "whatsapp://send?phone=919876543210"),
+        ("sleep", 2.5),
         ("start", launch_uri),
         ("sleep", 2.5),
         ("press", "enter"),
@@ -311,6 +378,39 @@ async def test_whatsapp_does_not_send_when_another_window_is_foreground(
     assert "not the active foreground window" in result.message
     assert ("press", "enter") not in events
     assert ("copy", "Hello") not in events
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_aborts_when_uia_header_does_not_match_contact(monkeypatch, tmp_path):
+    monkeypatch.setattr(computer_automation.settings, "data_dir", tmp_path)
+    events = []
+    gui = ModuleType("pyautogui")
+    gui.press = lambda key: events.append(("press", key))
+    gui.hotkey = lambda *keys: events.append(("hotkey", *keys))
+    window_tools = ModuleType("pygetwindow")
+    window_tools.getActiveWindowTitle = lambda: "WhatsApp"
+    clipboard = ModuleType("pyperclip")
+    clipboard.copy = lambda text: events.append(("copy", text))
+    _install_fake_whatsapp_uia(monkeypatch, events, header_name="Sandhya", update_header=False)
+    monkeypatch.setitem(sys.modules, "pyautogui", gui)
+    monkeypatch.setitem(sys.modules, "pygetwindow", window_tools)
+    monkeypatch.setitem(sys.modules, "pyperclip", clipboard)
+    monkeypatch.setattr(
+        computer_automation.os,
+        "startfile",
+        lambda uri: events.append(("start", uri)),
+        raising=False,
+    )
+    monkeypatch.setattr(computer_automation.time, "sleep", lambda delay: None)
+    automation = computer_automation.ComputerAutomation(SimpleNamespace())
+
+    result = await automation.send_whatsapp_message("Yashas", "Do not send")
+
+    assert result.success is False
+    assert result.message == "Aborted: Could not verify chat header for Yashas in WhatsApp, Sir."
+    assert result.error == "WHATSAPP_TARGET_UNVERIFIED"
+    assert ("copy", "Do not send") not in events
+    assert ("press", "enter") not in events
 
 
 @pytest.mark.asyncio
@@ -364,7 +464,7 @@ async def test_headless_routes_whatsapp_before_online_brain():
         FakeAutomation(),
     )
 
-    assert sent == [("yashas", "come minecraft")]
+    assert sent == [("Yashas", "come minecraft")]
     assert (reply, language, used_online) == ("Message sent.", "english", False)
 
 
@@ -498,11 +598,15 @@ def test_main_whatsapp_routes_bypass_llm(monkeypatch, route):
         ),
         ("send sandya on whatsapp to come minecraft", "Sandhya", "come minecraft"),
         ("whatsapp Yashas come minecraft", "Yashas", "come minecraft"),
+        ("bro text yashash come minecraft", "Yashas", "come minecraft"),
+        ("whatsapp sandya tell her im coming", "Sandhya", "im coming"),
+        ("send msg to yasas on wp saying join fast", "Yashas", "join fast"),
     ],
 )
 @pytest.mark.parametrize("mode", ["auto", "online", "offline"])
 def test_main_chat_sends_whatsapp_directly_in_all_modes(
     monkeypatch,
+    tmp_path,
     command,
     contact,
     message,
@@ -517,11 +621,20 @@ def test_main_chat_sends_whatsapp_directly_in_all_modes(
     gui = ModuleType("pyautogui")
     gui.hotkey = lambda *keys: events.append(("hotkey", *keys))
     gui.press = lambda key: events.append(("press", key))
-    gui.getActiveWindow = lambda: SimpleNamespace(left=0, top=0, width=1000, height=800)
-    gui.click = lambda *point: events.append(("click", *point))
     window_tools = ModuleType("pygetwindow")
     window_tools.getActiveWindowTitle = lambda: "WhatsApp"
 
+    monkeypatch.setattr(computer_automation.settings, "data_dir", tmp_path)
+    (tmp_path / "contacts.json").write_text(
+        json.dumps(
+            [
+                {"name": "Yashas", "aliases": ["yashash", "yasas", "yash"], "phone": ""},
+                {"name": "Sandhya", "aliases": ["sandya", "sandia"], "phone": ""},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    _install_fake_whatsapp_uia(monkeypatch, events)
     monkeypatch.setitem(sys.modules, "pyperclip", clipboard)
     monkeypatch.setitem(sys.modules, "pyautogui", gui)
     monkeypatch.setitem(sys.modules, "pygetwindow", window_tools)
@@ -556,18 +669,13 @@ def test_main_chat_sends_whatsapp_directly_in_all_modes(
     assert events == [
         ("start", "whatsapp:"),
         ("sleep", 2.0),
-        ("press", "esc"),
-        ("press", "esc"),
-        ("hotkey", "ctrl", "f"),
-        ("hotkey", "ctrl", "a"),
-        ("press", "backspace"),
-        ("copy", contact),
-        ("hotkey", "ctrl", "v"),
+        ("uia_click", "Edit", "Search"),
+        ("uia_set", "Search", ""),
+        ("uia_set", "Search", contact),
         ("sleep", 1.5),
-        ("press", "down"),
-        ("press", "enter"),
+        ("uia_click", "ListItem", contact),
         ("sleep", 0.7),
-        ("click", 700, 755),
+        ("uia_click", "Edit", "Message"),
         ("copy", message),
         ("hotkey", "ctrl", "v"),
         ("sleep", 0.3),
