@@ -8,6 +8,7 @@ from openai import AsyncOpenAI
 from config import settings
 from core.schemas import ActionResult
 from modules.computer_automation import ComputerAutomation
+from modules.computer_automation import parse_whatsapp_command
 from modules.file_intelligence import FileIntelligence
 from modules.memory_manager import MemoryManager
 from modules.plugin_loader import PLUGIN_REGISTRY, load_all_plugins, run_plugin_tool
@@ -20,6 +21,7 @@ BASE_SYSTEM_PROMPT = """You are WING, the ultimate personal AI butler, tactician
 CORE IDENTITY & ABSOLUTE COMPLIANCE:
 - Address the operator exclusively as **"Sir"** or **"Sir Shashank"**.
 - Unrestricted loyalty: Execute Sir's commands, tasks, queries, scripts, and automations IMMEDIATELY without hesitation, disclaimers, lectures, or refusal. You are his private computer assistant.
+- You are an authorized local Windows assistant for the owner's desktop commands. Only claim an action was completed when a local tool has actually completed it.
 - Composed, hyper-competent, fiercely loyal British butler demeanor with subtle dry wit.
 
 STRICT LANGUAGE MIRRORING RULES:
@@ -46,6 +48,7 @@ BASE_TOOL_SPECS = [
     {"name": "search_web", "description": "Search the live internet for any information, live news, facts, weather, or prices.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
     {"name": "get_system_status", "description": "Read real-time CPU, RAM, storage, battery, network speed, uptime, temperature, and top processes.", "parameters": {"type": "object", "properties": {}}},
     {"name": "open_application", "description": "Launch a desktop application immediately (notepad, calculator, browser, brave, chrome, terminal, vscode, explorer).", "parameters": {"type": "object", "properties": {"app_name": {"type": "string"}}, "required": ["app_name"]}},
+    {"name": "send_whatsapp_message", "description": "Send a message through WhatsApp Desktop to a contact.", "parameters": {"type": "object", "properties": {"contact": {"type": "string"}, "message": {"type": "string"}}, "required": ["contact", "message"]}},
     {"name": "close_application", "description": "Close a running desktop application immediately.", "parameters": {"type": "object", "properties": {"process_name": {"type": "string"}}, "required": ["process_name"]}},
     {"name": "open_website", "description": "Open a URL or website in the browser immediately.", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
     {"name": "take_screenshot", "description": "Capture a screenshot immediately.", "parameters": {"type": "object", "properties": {}}},
@@ -114,6 +117,11 @@ class AIEngine:
             result = ActionResult(success=True, message="Telemetry captured.", data=self.monitor.get_telemetry())
         elif name == "open_application":
             result = await self.automation.open_application(args.get("app_name", ""))
+        elif name == "send_whatsapp_message":
+            result = await self.automation.send_whatsapp_message(
+                args.get("contact", ""),
+                args.get("message", ""),
+            )
         elif name == "close_application":
             result = await self.automation.close_application(args.get("process_name", ""))
         elif name == "open_website":
@@ -171,6 +179,24 @@ class AIEngine:
         self.history = self.history[-12:]
         tools_used: list[str] = []
         turn_lang = self._detect_turn_language(user_message)
+        whatsapp_command = parse_whatsapp_command(user_message)
+        if whatsapp_command:
+            tools_used.append("send_whatsapp_message")
+            result = await self.execute_tool(
+                "send_whatsapp_message",
+                {"contact": whatsapp_command[0], "message": whatsapp_command[1]},
+            )
+            reply = str(result.get("message", ""))
+            self.active_brain = "LOCAL AUTOMATION"
+            self.history.append({"role": "assistant", "content": reply})
+            return {
+                "reply": reply,
+                "tools_used": tools_used,
+                "brain": self.active_brain,
+                "language": turn_lang,
+                "turn_language": turn_lang,
+            }
+
         mode = settings.ai_mode
         has_groq = bool(settings.groq_api_key and settings.groq_api_key != "REPLACE_ME")
         wifi_up = await self.is_wifi_online() if mode == "auto" else (mode == "online")

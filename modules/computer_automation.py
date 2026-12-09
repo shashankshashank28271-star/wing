@@ -1,6 +1,9 @@
 import asyncio
 from datetime import datetime
+import os
+import re
 import subprocess
+import time
 import webbrowser
 import mss
 import psutil
@@ -9,9 +12,74 @@ from core.schemas import ActionResult, RiskLevel
 from core.security import SecurityManager
 
 
+def parse_whatsapp_command(command: str) -> tuple[str, str] | None:
+    patterns = (
+        r"^(?:(?:open|launch|start)\s+)?whatsapp\s+(?:and\s+)?search\s+"
+        r"(?P<contact>.+?)\s+(?:and\s+)?(?:text|message|send)"
+        r"(?:\s+(?:him|her|them))?(?:\s+to)?\s+(?P<message>.+)$",
+        r"^(?:open\s+)?whatsapp\s+(?P<contact>.+?)\s+(?:and\s+)?"
+        r"(?:text|message|send)(?:\s+(?:him|her|them))?"
+        r"(?:\s+to)?\s+(?P<message>.+)$",
+        r"^whatsapp\s+(?P<contact>\S+)\s+(?P<message>.+)$",
+    )
+    for pattern in patterns:
+        match = re.match(pattern, command.strip(), flags=re.IGNORECASE)
+        if match:
+            contact = match.group("contact").strip()
+            message = match.group("message").strip()
+            if contact and message:
+                return contact, message
+    return None
+
+
 class ComputerAutomation:
     def __init__(self, security: SecurityManager) -> None:
         self.security = security
+
+    async def send_whatsapp_message(self, contact: str, message: str) -> ActionResult:
+        contact = contact.strip()
+        message = message.strip()
+        if not contact or not message:
+            return ActionResult(success=False, message="A WhatsApp contact and message are required.")
+
+        approved = await self.security.authorize(
+            action="send_whatsapp_message",
+            description=f"Send a WhatsApp message to {contact}.",
+            risk=RiskLevel.CONFIRM,
+            parameters={"contact": contact, "message": message},
+        )
+        if not approved:
+            return ActionResult(success=False, message="WhatsApp message denied by Sir.")
+
+        if os.name != "nt":
+            return ActionResult(success=False, message="WhatsApp Desktop messaging requires Windows.")
+
+        def _send() -> None:
+            import pyautogui
+            import pyperclip
+
+            os.startfile("whatsapp:")
+            time.sleep(2)
+            pyautogui.hotkey("ctrl", "f")
+            time.sleep(0.3)
+            pyperclip.copy(contact)
+            pyautogui.hotkey("ctrl", "v")
+            time.sleep(0.5)
+            pyautogui.press("enter")
+            time.sleep(0.8)
+            pyperclip.copy(message)
+            pyautogui.hotkey("ctrl", "v")
+            pyautogui.press("enter")
+
+        try:
+            await asyncio.to_thread(_send)
+        except Exception as exc:
+            return ActionResult(
+                success=False,
+                message=f"Failed to send a WhatsApp message to {contact}.",
+                error=str(exc),
+            )
+        return ActionResult(success=True, message=f"WhatsApp message sent to {contact}.")
 
     async def open_application(self, app_key: str) -> ActionResult:
         key = app_key.strip().lower()

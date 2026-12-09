@@ -28,7 +28,7 @@ from pydantic import BaseModel, Field
 from config import settings
 from core.security import SecurityManager
 from modules.ai_engine import AIEngine
-from modules.computer_automation import ComputerAutomation
+from modules.computer_automation import ComputerAutomation, parse_whatsapp_command
 from modules.file_intelligence import FileIntelligence
 from modules.memory_manager import MemoryManager
 from modules.productivity import ProductivityManager
@@ -614,6 +614,11 @@ async def _offline_direct_command(
 ) -> str | None:
     lower = command.lower().strip()
 
+    whatsapp_command = parse_whatsapp_command(command)
+    if whatsapp_command:
+        result = await automation.send_whatsapp_message(*whatsapp_command)
+        return result.message
+
     if re.search(r"\b(?:what(?:'s| is)? the time|current time|tell me the time|time yestu)\b", lower):
         return f"It is {datetime.now().strftime('%I:%M %p')}."
 
@@ -670,6 +675,8 @@ async def _offline_reply(
                     "role": "system",
                     "content": (
                         "You are WING, a concise local-only assistant. Address the user as Sir. "
+                        "You are an authorized local Windows assistant executing the owner's own desktop commands. "
+                        "When a supported local action is requested, use the local automation instead of refusing; "
                         f"Reply in {language} when practical. You have no live internet access and "
                         "must not claim to have performed actions you did not perform."
                     ),
@@ -695,6 +702,12 @@ async def _reply_to_command(
     monitor: SystemMonitor,
     automation: ComputerAutomation,
 ) -> tuple[str, str, bool]:
+    whatsapp_command = parse_whatsapp_command(command)
+    if whatsapp_command:
+        language = brain._detect_turn_language(command)
+        result = await automation.send_whatsapp_message(*whatsapp_command)
+        return result.message, language, False
+
     if online:
         try:
             result = await brain.chat(command)

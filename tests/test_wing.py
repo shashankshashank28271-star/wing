@@ -1,13 +1,15 @@
 import io
 import json
+import sys
 import wave
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import numpy as np
 from core.schemas import RiskLevel
 from core.security import SecurityManager
 import headless_wing
+import modules.computer_automation as computer_automation
 from headless_wing import (
     AmbientNoiseFloor,
     ConsecutiveSpeechTrigger,
@@ -137,6 +139,94 @@ def test_security_sandbox_and_allowlist():
 
     with pytest.raises(PermissionError):
         sec.validate_workspace_path("../../outside_secret.txt")
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_direct_command_parses_contact_and_message(monkeypatch):
+    events = []
+    clipboard = ModuleType("pyperclip")
+    clipboard.copy = lambda text: events.append(("copy", text))
+    gui = ModuleType("pyautogui")
+    gui.hotkey = lambda *keys: events.append(("hotkey", *keys))
+    gui.press = lambda key: events.append(("press", key))
+
+    async def authorize(*args, **kwargs):
+        return True
+
+    monkeypatch.setitem(sys.modules, "pyperclip", clipboard)
+    monkeypatch.setitem(sys.modules, "pyautogui", gui)
+    monkeypatch.setattr(
+        computer_automation.os,
+        "startfile",
+        lambda uri: events.append(("start", uri)),
+        raising=False,
+    )
+    monkeypatch.setattr(computer_automation.time, "sleep", lambda duration: None)
+    automation = computer_automation.ComputerAutomation(SimpleNamespace(authorize=authorize))
+
+    reply = await headless_wing._offline_direct_command(
+        "open whatsapp and search yashas and text him to come minecraft",
+        object(),
+        automation,
+    )
+
+    assert reply == "WhatsApp message sent to yashas."
+    assert ("start", "whatsapp:") in events
+    assert [event for event in events if event[0] == "copy"] == [
+        ("copy", "yashas"),
+        ("copy", "come minecraft"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_ai_engine_routes_whatsapp_without_calling_provider(monkeypatch):
+    sent = []
+
+    class FakeAutomation:
+        async def send_whatsapp_message(self, contact, message):
+            sent.append((contact, message))
+            return SimpleNamespace(message=f"WhatsApp message sent to {contact}.", model_dump=lambda: {})
+
+    brain = headless_wing.AIEngine(None, None, None, None, None, FakeAutomation())
+
+    async def unexpected_provider_probe():
+        raise AssertionError("WhatsApp commands must be routed before provider selection.")
+
+    monkeypatch.setattr(brain, "is_wifi_online", unexpected_provider_probe)
+    result = await brain.chat("open whatsapp and search yashas and text him to come minecraft")
+
+    assert sent == [("yashas", "come minecraft")]
+    assert result["tools_used"] == ["send_whatsapp_message"]
+    assert result["brain"] == "LOCAL AUTOMATION"
+
+
+@pytest.mark.asyncio
+async def test_headless_routes_whatsapp_before_online_brain():
+    sent = []
+
+    class FakeBrain:
+        def _detect_turn_language(self, command):
+            return "english"
+
+        async def chat(self, command):
+            raise AssertionError("WhatsApp commands must not be sent to the online brain.")
+
+    class FakeAutomation:
+        async def send_whatsapp_message(self, contact, message):
+            sent.append((contact, message))
+            return SimpleNamespace(message="Message sent.")
+
+    reply, language, used_online = await headless_wing._reply_to_command(
+        "whatsapp yashas come minecraft",
+        True,
+        FakeBrain(),
+        object(),
+        object(),
+        FakeAutomation(),
+    )
+
+    assert sent == [("yashas", "come minecraft")]
+    assert (reply, language, used_online) == ("Message sent.", "english", False)
 
 
 @pytest.mark.asyncio
