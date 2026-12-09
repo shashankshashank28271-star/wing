@@ -8,9 +8,12 @@ from core.security import SecurityManager
 import headless_wing
 from headless_wing import (
     AmbientNoiseFloor,
+    ConsecutiveSpeechTrigger,
+    MIN_CONSECUTIVE_SPEECH_FRAMES,
     StatefulHighPass,
     WAKE_REGEX,
     _encode_wav,
+    _is_speechless_transcript,
     _pre_roll_sample_count,
     highpass_filter,
     transcribe_turn,
@@ -63,10 +66,44 @@ def test_audio_wav_is_normalized_mono_16khz_pcm():
 
 
 def test_noise_floor_adapts_to_quiet_ambient_changes():
-    floor = AmbientNoiseFloor(0.01)
+    floor = AmbientNoiseFloor(0.005)
     original = floor.rms
+    assert floor.threshold == 0.022
     floor.update(original * 1.2)
     assert floor.rms > original
+    assert MIN_CONSECUTIVE_SPEECH_FRAMES == 3
+
+
+def test_speech_trigger_requires_three_consecutive_frames():
+    trigger = ConsecutiveSpeechTrigger()
+    assert trigger.update(0.03, 0.022) is False
+    assert trigger.update(0.03, 0.022) is False
+    assert trigger.update(0.03, 0.022) is True
+    assert trigger.update(0.01, 0.022) is False
+
+
+@pytest.mark.parametrize(
+    "transcript, ignored",
+    [
+        ("", True),
+        ("Thank you for watching!", True),
+        ("thanks for watching", True),
+        ("Satsang with Mooji", True),
+        ("subtitles by", True),
+        ("You", True),
+        ("你好", True),
+        ("நன்றி", True),
+        ("Obrigado por assistir", True),
+        ("Olá, tudo bem?", True),
+        ("你好, what time is it?", False),
+        ("Olá Sir", False),
+        ("क्या समय है", False),
+        ("ಏನು ಸಮಾಚಾರ", False),
+        ("Inscreva-se no canal", True),
+    ],
+)
+def test_hallucination_filter(transcript, ignored):
+    assert _is_speechless_transcript(transcript) is ignored
 
 
 @pytest.mark.asyncio

@@ -10,6 +10,7 @@ import socket
 import sys
 import threading
 import time
+import unicodedata
 import wave
 from datetime import datetime
 from pathlib import Path
@@ -32,7 +33,24 @@ from modules.web_intelligence import WebIntelligence
 TARGET_SAMPLE_RATE = 16000
 BLOCK_SIZE = 512
 PRE_ROLL_SECONDS = 0.45
+MIN_CONSECUTIVE_SPEECH_FRAMES = 3
 WAKE_REGEX = re.compile(r"\b(?:hey\s+wing|hay\s+wing|hey\s+win|hey\s+ving|wing)\b", re.IGNORECASE)
+_LANGUAGE_KEYWORD_RE = re.compile(
+    r"\b(?:hey|wing|sir|hello|hi|what|time|is|the|system|status|battery|open|youtube|"
+    r"calculator|weather|news|yes|please|how|are|kya|hai|hain|batao|kholo|aaj|ka|"
+    r"mausam|kaisa|haal|nahi|karo|yenu|samachara|hegiddira|maadi|maadtini|yestu|"
+    r"heli|ivattu|howdu)\b",
+    re.IGNORECASE,
+)
+_HINDI_KANNADA_KEYWORDS = (
+    "नमस्ते", "क्या", "है", "हैं", "बताओ", "खोलो", "आज", "समय", "मौसम", "बैटरी", "स्थिति",
+    "ನಮಸ್ಕಾರ", "ಏನು", "ಸಮಾಚಾರ", "ಹೇಗಿದ್ದೀರ", "ಮಾಡಿ", "ತೆರೆ", "ಸಮಯ", "ಬ್ಯಾಟರಿ", "ಸ್ಥಿತಿ", "ಹೇಳಿ",
+)
+_PORTUGUESE_HALLUCINATION_RE = re.compile(
+    r"\b(?:obrigado|obrigada|assistir|assistindo|legendas|inscreva(?:[\s-]+se)?|voc[eê]s?|n[aã]o|tchau|bom\s+dia)\b",
+    re.IGNORECASE,
+)
+_PORTUGUESE_DIACRITIC_RE = re.compile(r"[áàâãéêíóôõúç]", re.IGNORECASE)
 WHISPER_PROMPT = (
     "Hey Wing, Sir. Accurate transcription in English, Hinglish, and Kanglish: "
     "what is the time, system status, battery level, open YouTube, aaj ka weather batao, "
@@ -101,11 +119,20 @@ class AmbientNoiseFloor:
 
     @property
     def threshold(self) -> float:
-        return max(0.008, min(0.075, self.rms * 2.7))
+        return max(0.022, self.rms * 3.2)
 
     def update(self, rms: float) -> None:
         if rms <= self.threshold * 1.25:
             self.rms = max(0.001, (self.rms * 0.96) + (rms * 0.04))
+
+
+class ConsecutiveSpeechTrigger:
+    def __init__(self) -> None:
+        self.frames = 0
+
+    def update(self, rms: float, threshold: float) -> bool:
+        self.frames = self.frames + 1 if rms > threshold else 0
+        return self.frames >= MIN_CONSECUTIVE_SPEECH_FRAMES
 
 
 def _mono_float32(indata: np.ndarray) -> np.ndarray:
@@ -266,6 +293,7 @@ def record_until_silence(
     last_voice = time.monotonic()
     listen_started = last_voice
     speech_started: float | None = None
+    speech_trigger = ConsecutiveSpeechTrigger()
 
     try:
         with sd.InputStream(
@@ -303,7 +331,7 @@ def record_until_silence(
                             buffered_samples -= overflow
                         else:
                             buffered_samples -= oldest.size
-                    if rms > noise_floor.threshold:
+                    if speech_trigger.update(rms, noise_floor.threshold):
                         started = True
                         speech_started = now
                         last_voice = now
@@ -329,14 +357,35 @@ def record_until_silence(
 
 
 def _is_speechless_transcript(text: str) -> bool:
-    return text.lower().strip(".!?, ") in {
-        "",
-        "you",
-        "thank you",
+    normalized = re.sub(r"[\W_]+", " ", text.casefold(), flags=re.UNICODE).strip()
+    if not normalized or normalized == "you":
+        return True
+
+    artifacts = (
+        "thank you for watching",
         "thanks for watching",
-        "bye",
+        "satsang with mooji",
         "subtitles by",
-    }
+        "thank you",
+        "bye",
+    )
+    if any(artifact in normalized for artifact in artifacts):
+        return True
+
+    has_supported_keyword = bool(_LANGUAGE_KEYWORD_RE.search(text)) or any(
+        keyword in text for keyword in _HINDI_KANNADA_KEYWORDS
+    )
+    has_non_latin_script = any(
+        character.isalpha()
+        and ord(character) > 127
+        and "LATIN" not in unicodedata.name(character, "")
+        for character in text
+    )
+    has_portuguese_marker = bool(
+        _PORTUGUESE_HALLUCINATION_RE.search(normalized)
+        or _PORTUGUESE_DIACRITIC_RE.search(text)
+    )
+    return (has_non_latin_script or has_portuguese_marker) and not has_supported_keyword
 
 
 async def transcribe_trilingual(client: httpx.AsyncClient, wav_bytes: bytes) -> str:
