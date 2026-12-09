@@ -1,0 +1,19 @@
+{
+  "contacts": [
+    {
+      "name": "Yashas",
+      "aliases": [
+        "Yashash",
+        "Yasas"
+      ],
+      "phone": null
+    },
+    {
+      "name": "Sandhya",
+      "aliases": [
+        "Sandya"
+      ],
+      "phone": null
+    }
+  ]
+}

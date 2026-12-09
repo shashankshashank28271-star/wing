@@ -141,6 +141,16 @@ def test_security_sandbox_and_allowlist():
         sec.validate_workspace_path("../../outside_secret.txt")
 
 
+def test_whatsapp_contact_name_fuzzy_resolution(tmp_path, monkeypatch):
+    monkeypatch.setattr(computer_automation.settings, "data_dir", tmp_path)
+
+    assert computer_automation.resolve_contact_name("yashash") == "Yashas"
+    assert computer_automation.resolve_contact_name("yasas") == "Yashas"
+    assert computer_automation.resolve_contact_name("sandya") == "Sandhya"
+    assert computer_automation.resolve_contact_name("New Contact") == "New Contact"
+    assert (tmp_path / "contacts.json").exists()
+
+
 @pytest.mark.asyncio
 async def test_whatsapp_direct_command_parses_contact_and_message(monkeypatch):
     events = []
@@ -149,6 +159,8 @@ async def test_whatsapp_direct_command_parses_contact_and_message(monkeypatch):
     gui = ModuleType("pyautogui")
     gui.hotkey = lambda *keys: events.append(("hotkey", *keys))
     gui.press = lambda key: events.append(("press", key))
+    gui.getActiveWindow = lambda: SimpleNamespace(left=10, top=20, width=1000, height=800)
+    gui.click = lambda *point: events.append(("click", *point))
 
     monkeypatch.setitem(sys.modules, "pyperclip", clipboard)
     monkeypatch.setitem(sys.modules, "pyautogui", gui)
@@ -158,7 +170,7 @@ async def test_whatsapp_direct_command_parses_contact_and_message(monkeypatch):
         lambda uri: events.append(("start", uri)),
         raising=False,
     )
-    monkeypatch.setattr(computer_automation.time, "sleep", lambda duration: None)
+    monkeypatch.setattr(computer_automation.time, "sleep", lambda duration: events.append(("sleep", duration)))
     automation = computer_automation.ComputerAutomation(SimpleNamespace())
 
     reply = await headless_wing._offline_direct_command(
@@ -167,11 +179,27 @@ async def test_whatsapp_direct_command_parses_contact_and_message(monkeypatch):
         automation,
     )
 
-    assert reply == "Sent WhatsApp message to yashas: come minecraft, Sir."
-    assert ("start", "whatsapp:") in events
-    assert [event for event in events if event[0] == "copy"] == [
-        ("copy", "yashas"),
+    assert reply == "Sent WhatsApp message to Yashas: come minecraft, Sir."
+    assert events == [
+        ("start", "whatsapp:"),
+        ("sleep", 2.2),
+        ("press", "esc"),
+        ("press", "esc"),
+        ("hotkey", "ctrl", "f"),
+        ("hotkey", "ctrl", "a"),
+        ("press", "backspace"),
+        ("copy", "Yashas"),
+        ("hotkey", "ctrl", "v"),
+        ("sleep", 1.5),
+        ("press", "down"),
+        ("sleep", 0.4),
+        ("press", "enter"),
+        ("sleep", 0.6),
+        ("click", 710, 775),
         ("copy", "come minecraft"),
+        ("hotkey", "ctrl", "v"),
+        ("sleep", 0.3),
+        ("press", "enter"),
     ]
 
 
@@ -182,7 +210,10 @@ async def test_ai_engine_routes_whatsapp_without_calling_provider(monkeypatch):
     class FakeAutomation:
         async def send_whatsapp_message(self, contact, message):
             sent.append((contact, message))
-            return ActionResult(success=True, message=f"WhatsApp message sent to {contact}.")
+            return ActionResult(
+                success=True,
+                message=f"Sent WhatsApp message to {contact}: {message}, Sir.",
+            )
 
     brain = headless_wing.AIEngine(None, None, None, None, None, FakeAutomation())
 
@@ -317,7 +348,10 @@ def test_main_whatsapp_routes_bypass_llm(monkeypatch, route):
     class FakeAutomation:
         async def send_whatsapp_message(self, contact, message):
             sent.append((contact, message))
-            return ActionResult(success=True, message=f"WhatsApp message sent to {contact}.")
+            return ActionResult(
+                success=True,
+                message=f"Sent WhatsApp message to {contact}: {message}, Sir.",
+            )
 
     brain = headless_wing.AIEngine(None, None, None, None, None, FakeAutomation())
 
@@ -348,12 +382,12 @@ def test_main_whatsapp_routes_bypass_llm(monkeypatch, route):
     ("command", "contact", "message"),
     [
         (
-            "open whatsapp and search yashas and text him to come minecraft",
-            "yashas",
+            "open whatsapp and search yashash and text him to come minecraft",
+            "Yashas",
             "come minecraft",
         ),
-        ("send yashas on whatsapp to come minecraft", "yashas", "come minecraft"),
-        ("whatsapp yashas come minecraft", "yashas", "come minecraft"),
+        ("send sandya on whatsapp to come minecraft", "Sandhya", "come minecraft"),
+        ("whatsapp Yashas come minecraft", "Yashas", "come minecraft"),
     ],
 )
 @pytest.mark.parametrize("mode", ["auto", "online", "offline"])
@@ -373,6 +407,8 @@ def test_main_chat_sends_whatsapp_directly_in_all_modes(
     gui = ModuleType("pyautogui")
     gui.hotkey = lambda *keys: events.append(("hotkey", *keys))
     gui.press = lambda key: events.append(("press", key))
+    gui.getActiveWindow = lambda: SimpleNamespace(left=0, top=0, width=1000, height=800)
+    gui.click = lambda *point: events.append(("click", *point))
 
     monkeypatch.setitem(sys.modules, "pyperclip", clipboard)
     monkeypatch.setitem(sys.modules, "pyautogui", gui)
@@ -406,17 +442,23 @@ def test_main_chat_sends_whatsapp_directly_in_all_modes(
     assert response.json()["tools_used"] == ["send_whatsapp_message"]
     assert events == [
         ("start", "whatsapp:"),
-        ("sleep", 2),
+        ("sleep", 2.2),
+        ("press", "esc"),
+        ("press", "esc"),
         ("hotkey", "ctrl", "f"),
         ("hotkey", "ctrl", "a"),
         ("press", "backspace"),
         ("copy", contact),
         ("hotkey", "ctrl", "v"),
-        ("sleep", 1.2),
+        ("sleep", 1.5),
         ("press", "down"),
+        ("sleep", 0.4),
         ("press", "enter"),
+        ("sleep", 0.6),
+        ("click", 700, 755),
         ("copy", message),
         ("hotkey", "ctrl", "v"),
+        ("sleep", 0.3),
         ("press", "enter"),
     ]
 
