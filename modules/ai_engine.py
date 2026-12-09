@@ -186,7 +186,13 @@ class AIEngine:
                 "send_whatsapp_message",
                 {"contact": whatsapp_command[0], "message": whatsapp_command[1]},
             )
-            reply = str(result.get("message", ""))
+            if result.get("success"):
+                reply = (
+                    f"Sent WhatsApp message to {whatsapp_command[0]}: "
+                    f"{whatsapp_command[1]}, Sir."
+                )
+            else:
+                reply = str(result.get("message", "Failed to send WhatsApp message."))
             self.active_brain = "LOCAL AUTOMATION"
             self.history.append({"role": "assistant", "content": reply})
             return {

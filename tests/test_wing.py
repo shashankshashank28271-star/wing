@@ -150,9 +150,6 @@ async def test_whatsapp_direct_command_parses_contact_and_message(monkeypatch):
     gui.hotkey = lambda *keys: events.append(("hotkey", *keys))
     gui.press = lambda key: events.append(("press", key))
 
-    async def authorize(*args, **kwargs):
-        return True
-
     monkeypatch.setitem(sys.modules, "pyperclip", clipboard)
     monkeypatch.setitem(sys.modules, "pyautogui", gui)
     monkeypatch.setattr(
@@ -162,7 +159,7 @@ async def test_whatsapp_direct_command_parses_contact_and_message(monkeypatch):
         raising=False,
     )
     monkeypatch.setattr(computer_automation.time, "sleep", lambda duration: None)
-    automation = computer_automation.ComputerAutomation(SimpleNamespace(authorize=authorize))
+    automation = computer_automation.ComputerAutomation(SimpleNamespace())
 
     reply = await headless_wing._offline_direct_command(
         "open whatsapp and search yashas and text him to come minecraft",
@@ -170,7 +167,7 @@ async def test_whatsapp_direct_command_parses_contact_and_message(monkeypatch):
         automation,
     )
 
-    assert reply == "WhatsApp message sent to yashas."
+    assert reply == "Sent WhatsApp message to yashas: come minecraft, Sir."
     assert ("start", "whatsapp:") in events
     assert [event for event in events if event[0] == "copy"] == [
         ("copy", "yashas"),
@@ -185,7 +182,7 @@ async def test_ai_engine_routes_whatsapp_without_calling_provider(monkeypatch):
     class FakeAutomation:
         async def send_whatsapp_message(self, contact, message):
             sent.append((contact, message))
-            return SimpleNamespace(message=f"WhatsApp message sent to {contact}.", model_dump=lambda: {})
+            return ActionResult(success=True, message=f"WhatsApp message sent to {contact}.")
 
     brain = headless_wing.AIEngine(None, None, None, None, None, FakeAutomation())
 
@@ -198,6 +195,7 @@ async def test_ai_engine_routes_whatsapp_without_calling_provider(monkeypatch):
     assert sent == [("yashas", "come minecraft")]
     assert result["tools_used"] == ["send_whatsapp_message"]
     assert result["brain"] == "LOCAL AUTOMATION"
+    assert result["reply"] == "Sent WhatsApp message to yashas: come minecraft, Sir."
 
 
 @pytest.mark.asyncio
@@ -341,9 +339,86 @@ def test_main_whatsapp_routes_bypass_llm(monkeypatch, route):
 
     assert response.status_code == 200
     assert sent == [("yashas", "come minecraft")]
-    assert response.json()["reply"] == "WhatsApp message sent to yashas."
+    assert response.json()["reply"] == "Sent WhatsApp message to yashas: come minecraft, Sir."
     if route == "/api/phone/command":
         assert response.json()["audio_base64"] == "YXVkaW8="
+
+
+@pytest.mark.parametrize(
+    ("command", "contact", "message"),
+    [
+        (
+            "open whatsapp and search yashas and text him to come minecraft",
+            "yashas",
+            "come minecraft",
+        ),
+        ("send yashas on whatsapp to come minecraft", "yashas", "come minecraft"),
+        ("whatsapp yashas come minecraft", "yashas", "come minecraft"),
+    ],
+)
+@pytest.mark.parametrize("mode", ["auto", "online", "offline"])
+def test_main_chat_sends_whatsapp_directly_in_all_modes(
+    monkeypatch,
+    command,
+    contact,
+    message,
+    mode,
+):
+    from fastapi.testclient import TestClient
+    import main
+
+    events = []
+    clipboard = ModuleType("pyperclip")
+    clipboard.copy = lambda text: events.append(("copy", text))
+    gui = ModuleType("pyautogui")
+    gui.hotkey = lambda *keys: events.append(("hotkey", *keys))
+    gui.press = lambda key: events.append(("press", key))
+
+    monkeypatch.setitem(sys.modules, "pyperclip", clipboard)
+    monkeypatch.setitem(sys.modules, "pyautogui", gui)
+    monkeypatch.setattr(
+        computer_automation.os,
+        "startfile",
+        lambda uri: events.append(("start", uri)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        computer_automation.time,
+        "sleep",
+        lambda duration: events.append(("sleep", duration)),
+    )
+    monkeypatch.setattr(main.settings, "ai_mode", mode)
+
+    async def unexpected_provider_probe():
+        raise AssertionError("WhatsApp commands must be routed before provider selection.")
+
+    async def unexpected_confirmation(*args, **kwargs):
+        raise AssertionError("WhatsApp sends must not require another confirmation.")
+
+    monkeypatch.setattr(main.ai_eng, "is_wifi_online", unexpected_provider_probe)
+    monkeypatch.setattr(main.comp_auto.security, "authorize", unexpected_confirmation)
+
+    with TestClient(main.app) as client:
+        response = client.post("/api/chat", json={"message": command})
+
+    assert response.status_code == 200
+    assert response.json()["reply"] == f"Sent WhatsApp message to {contact}: {message}, Sir."
+    assert response.json()["tools_used"] == ["send_whatsapp_message"]
+    assert events == [
+        ("start", "whatsapp:"),
+        ("sleep", 2),
+        ("hotkey", "ctrl", "f"),
+        ("hotkey", "ctrl", "a"),
+        ("press", "backspace"),
+        ("copy", contact),
+        ("hotkey", "ctrl", "v"),
+        ("sleep", 1.2),
+        ("press", "down"),
+        ("press", "enter"),
+        ("copy", message),
+        ("hotkey", "ctrl", "v"),
+        ("press", "enter"),
+    ]
 
 
 @pytest.mark.parametrize("online", [True, False])

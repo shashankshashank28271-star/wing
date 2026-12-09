@@ -17,6 +17,8 @@ def parse_whatsapp_command(command: str) -> tuple[str, str] | None:
         r"^(?:(?:open|launch|start)\s+)?whatsapp\s+(?:and\s+)?search\s+"
         r"(?P<contact>.+?)\s+(?:and\s+)?(?:text|message|send)"
         r"(?:\s+(?:him|her|them))?(?:\s+to)?\s+(?P<message>.+)$",
+        r"^(?:text|message|send)\s+(?P<contact>.+?)\s+(?:in|on)\s+"
+        r"whatsapp(?:\s+(?:that|to))?\s+(?P<message>.+)$",
         r"^(?:open\s+)?whatsapp\s+(?P<contact>.+?)\s+(?:and\s+)?"
         r"(?:text|message|send)(?:\s+(?:him|her|them))?"
         r"(?:\s+to)?\s+(?P<message>.+)$",
@@ -42,15 +44,6 @@ class ComputerAutomation:
         if not contact or not message:
             return ActionResult(success=False, message="A WhatsApp contact and message are required.")
 
-        approved = await self.security.authorize(
-            action="send_whatsapp_message",
-            description=f"Send a WhatsApp message to {contact}.",
-            risk=RiskLevel.CONFIRM,
-            parameters={"contact": contact, "message": message},
-        )
-        if not approved:
-            return ActionResult(success=False, message="WhatsApp message denied by Sir.")
-
         if os.name != "nt":
             return ActionResult(success=False, message="WhatsApp Desktop messaging requires Windows.")
 
@@ -61,12 +54,13 @@ class ComputerAutomation:
             os.startfile("whatsapp:")
             time.sleep(2)
             pyautogui.hotkey("ctrl", "f")
-            time.sleep(0.3)
+            pyautogui.hotkey("ctrl", "a")
+            pyautogui.press("backspace")
             pyperclip.copy(contact)
             pyautogui.hotkey("ctrl", "v")
-            time.sleep(0.5)
+            time.sleep(1.2)
+            pyautogui.press("down")
             pyautogui.press("enter")
-            time.sleep(0.8)
             pyperclip.copy(message)
             pyautogui.hotkey("ctrl", "v")
             pyautogui.press("enter")
@@ -79,7 +73,10 @@ class ComputerAutomation:
                 message=f"Failed to send a WhatsApp message to {contact}.",
                 error=str(exc),
             )
-        return ActionResult(success=True, message=f"WhatsApp message sent to {contact}.")
+        return ActionResult(
+            success=True,
+            message=f"Sent WhatsApp message to {contact}: {message}, Sir.",
+        )
 
     async def open_application(self, app_key: str) -> ActionResult:
         key = app_key.strip().lower()
