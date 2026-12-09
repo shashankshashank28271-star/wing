@@ -6,7 +6,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import numpy as np
-from core.schemas import RiskLevel
+from core.schemas import ActionResult, RiskLevel
 from core.security import SecurityManager
 import headless_wing
 import modules.computer_automation as computer_automation
@@ -307,6 +307,43 @@ def test_health_and_phone_command_endpoints(monkeypatch, tmp_path):
         "phone_action": action,
     }
     assert calls == ["Open YouTube"]
+
+
+@pytest.mark.parametrize("route", ["/api/chat", "/api/phone/command"])
+def test_main_whatsapp_routes_bypass_llm(monkeypatch, route):
+    from fastapi.testclient import TestClient
+    import main
+
+    sent = []
+
+    class FakeAutomation:
+        async def send_whatsapp_message(self, contact, message):
+            sent.append((contact, message))
+            return ActionResult(success=True, message=f"WhatsApp message sent to {contact}.")
+
+    brain = headless_wing.AIEngine(None, None, None, None, None, FakeAutomation())
+
+    async def unexpected_provider_probe():
+        raise AssertionError("WhatsApp commands must be routed before provider selection.")
+
+    async def fake_synthesize(text, language):
+        return SimpleNamespace(success=True, data={"audio_base64": "YXVkaW8="})
+
+    monkeypatch.setattr(main, "ai_eng", brain)
+    monkeypatch.setattr(brain, "is_wifi_online", unexpected_provider_probe)
+    monkeypatch.setattr(main.voice_eng, "synthesize", fake_synthesize)
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            route,
+            json={"message": "open whatsapp and search yashas and text him to come minecraft"},
+        )
+
+    assert response.status_code == 200
+    assert sent == [("yashas", "come minecraft")]
+    assert response.json()["reply"] == "WhatsApp message sent to yashas."
+    if route == "/api/phone/command":
+        assert response.json()["audio_base64"] == "YXVkaW8="
 
 
 @pytest.mark.parametrize("online", [True, False])
