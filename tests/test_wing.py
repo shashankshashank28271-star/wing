@@ -1,5 +1,7 @@
 import io
+import json
 import wave
+from types import SimpleNamespace
 
 import pytest
 import numpy as np
@@ -179,3 +181,38 @@ async def test_plugin_architecture():
 
     phone_res = await run_plugin_tool("control_android_phone", {"action_type": "open_app", "target": "WhatsApp"})
     assert phone_res["success"] is True
+
+
+def test_health_and_phone_command_endpoints(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    import main
+
+    calls = []
+
+    async def fake_chat(message):
+        calls.append(message)
+        return {"reply": "Ready, Sir.", "turn_language": "english"}
+
+    async def fake_synthesize(text, language):
+        return SimpleNamespace(success=True, data={"audio_base64": "YXVkaW8="})
+
+    monkeypatch.setattr(main.ai_eng, "chat", fake_chat)
+    monkeypatch.setattr(main.voice_eng, "synthesize", fake_synthesize)
+    monkeypatch.setattr(main.settings, "data_dir", tmp_path)
+    action = {"action": "open_app", "target": "YouTube", "extra": ""}
+    (tmp_path / "phone_actions.json").write_text(json.dumps([action]), encoding="utf-8")
+
+    with TestClient(main.app) as client:
+        health = client.get("/health")
+        phone = client.post("/api/phone/command", json={"message": "Open YouTube"})
+
+    assert health.status_code == 200
+    assert health.json() == {"status": "ok"}
+    assert phone.status_code == 200
+    assert phone.json() == {
+        "reply": "Ready, Sir.",
+        "language": "english",
+        "audio_base64": "YXVkaW8=",
+        "phone_action": action,
+    }
+    assert calls == ["Open YouTube"]
