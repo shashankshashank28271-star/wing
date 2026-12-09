@@ -17,6 +17,7 @@ from headless_wing import (
     _encode_wav,
     _is_speechless_transcript,
     _pre_roll_sample_count,
+    create_phone_bridge_app,
     highpass_filter,
     transcribe_turn,
 )
@@ -216,3 +217,88 @@ def test_health_and_phone_command_endpoints(monkeypatch, tmp_path):
         "phone_action": action,
     }
     assert calls == ["Open YouTube"]
+
+
+@pytest.mark.parametrize("online", [True, False])
+def test_headless_phone_bridge_health_and_command_routes(monkeypatch, online):
+    from fastapi.testclient import TestClient
+
+    test_token = "t" * 32
+    monkeypatch.setattr(headless_wing.settings, "phone_bridge_token", test_token)
+    spoken = []
+    routed_paths = []
+
+    async def reachable():
+        return online
+
+    class FakeBrain:
+        async def chat(self, command):
+            routed_paths.append(("online", command))
+            return {
+                "reply": "online reply",
+                "brain": "GROQ (ONLINE)",
+                "turn_language": "english",
+            }
+
+        def _detect_turn_language(self, command):
+            return "english"
+
+    async def fake_offline_reply(client, command, monitor, automation, language):
+        routed_paths.append(("offline", command))
+        return "offline reply"
+
+    async def fake_speak(text, language, online=True):
+        spoken.append((text, language, online))
+
+    monkeypatch.setattr(headless_wing, "is_groq_reachable", reachable)
+    monkeypatch.setattr(headless_wing, "_offline_reply", fake_offline_reply)
+    monkeypatch.setattr(headless_wing, "speak_aloud", fake_speak)
+
+    app = create_phone_bridge_app(FakeBrain(), object(), object())
+    headers = {"Authorization": f"Bearer {test_token}"}
+    with TestClient(app) as client:
+        health = client.get("/health")
+        phone = client.post(
+            "/api/phone/command",
+            json={"message": "What is the time?"},
+            headers=headers,
+        )
+        chat = client.post(
+            "/api/chat",
+            json={"message": "What is the time?"},
+            headers=headers,
+        )
+
+    assert health.status_code == 200
+    assert health.json() == {"status": "ok"}
+    expected_reply = "online reply" if online else "offline reply"
+    assert phone.status_code == 200
+    assert phone.json() == {"reply": expected_reply}
+    assert chat.status_code == 200
+    assert chat.json() == {"reply": expected_reply}
+    expected_path = "online" if online else "offline"
+    assert routed_paths == [(expected_path, "What is the time?")] * 2
+    assert spoken == [(expected_reply, "english", online)]
+
+
+@pytest.mark.parametrize("token", ["", "too-short"])
+def test_headless_phone_bridge_rejects_commands_without_strong_token(monkeypatch, token):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(headless_wing.settings, "phone_bridge_token", token)
+    app = create_phone_bridge_app(None, None, None)
+    with TestClient(app) as client:
+        response = client.post("/api/phone/command", json={"message": "What is the time?"})
+
+    assert response.status_code == 503
+
+
+def test_phone_bridge_action_queue_roundtrip(monkeypatch, tmp_path):
+    from plugins import phone_bridge
+
+    monkeypatch.setattr(phone_bridge, "PHONE_QUEUE_FILE", tmp_path / "phone_actions.json")
+    assert phone_bridge.pop_phone_action() is None
+
+    action = phone_bridge._queue_phone_action("open_app", "YouTube")
+    assert phone_bridge.pop_phone_action() == action
+    assert phone_bridge.pop_phone_action() is None

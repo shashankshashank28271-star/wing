@@ -16,6 +16,7 @@ class Settings:
     preferred_browser: str = os.getenv("PREFERRED_BROWSER", "brave")
     groq_api_key: str = os.getenv("GROQ_API_KEY", "")
     groq_base_url: str = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
+    phone_bridge_token: str = os.getenv("PHONE_BRIDGE_TOKEN", "")
     groq_model: str = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
     groq_fallback_model: str = os.getenv("GROQ_FALLBACK_MODEL", "openai/gpt-oss-20b")
     ollama_base_url: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")

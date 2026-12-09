@@ -6,12 +6,14 @@ import math
 import os
 import queue
 import re
+import secrets
 import socket
 import sys
 import threading
 import time
 import unicodedata
 import wave
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -20,6 +22,9 @@ import httpx
 import numpy as np
 import pygame
 import sounddevice as sd
+import uvicorn
+from fastapi import FastAPI, Header, HTTPException
+from pydantic import BaseModel, Field
 from config import settings
 from core.security import SecurityManager
 from modules.ai_engine import AIEngine
@@ -29,8 +34,11 @@ from modules.memory_manager import MemoryManager
 from modules.productivity import ProductivityManager
 from modules.system_monitor import SystemMonitor
 from modules.web_intelligence import WebIntelligence
+from plugins.phone_bridge import pop_phone_action
 
 TARGET_SAMPLE_RATE = 16000
+PHONE_BRIDGE_PORT = 8000
+MIN_PHONE_BRIDGE_TOKEN_LENGTH = 32
 BLOCK_SIZE = 512
 PRE_ROLL_SECONDS = 0.45
 MIN_CONSECUTIVE_SPEECH_FRAMES = 3
@@ -69,6 +77,10 @@ _FASTER_WHISPER_MODEL = None
 _FASTER_WHISPER_UNAVAILABLE = False
 _PYTTSX3_ENGINE = None
 _PYTTSX3_LOCK = threading.Lock()
+
+
+class PhoneCommandRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
 
 
 def _filter_samples(
@@ -703,6 +715,160 @@ async def _reply_to_command(
     return reply, language, False
 
 
+@asynccontextmanager
+async def _locked_command(lock: threading.Lock):
+    acquire_task = asyncio.create_task(asyncio.to_thread(lock.acquire))
+    try:
+        await asyncio.shield(acquire_task)
+    except asyncio.CancelledError:
+        await asyncio.shield(acquire_task)
+        lock.release()
+        raise
+
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def _authorize_phone_bridge(authorization: str | None) -> None:
+    expected = settings.phone_bridge_token.strip()
+    if len(expected) < MIN_PHONE_BRIDGE_TOKEN_LENGTH:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Phone Bridge commands are disabled; configure PHONE_BRIDGE_TOKEN "
+                "with at least 32 characters."
+            ),
+        )
+
+    scheme, separator, supplied = (authorization or "").partition(" ")
+    if (
+        scheme.casefold() != "bearer"
+        or not separator
+        or not secrets.compare_digest(supplied.strip(), expected)
+    ):
+        raise HTTPException(status_code=401, detail="A valid Bearer token is required.")
+
+
+def create_phone_bridge_app(
+    brain: AIEngine,
+    monitor: SystemMonitor,
+    automation: ComputerAutomation,
+    command_lock: threading.Lock | None = None,
+) -> FastAPI:
+    app = FastAPI(title="WING Headless Phone Bridge")
+    shared_command_lock = command_lock or threading.Lock()
+
+    async def run_command(message: str, speak: bool) -> dict[str, str]:
+        command = message.strip()
+        if not command:
+            raise HTTPException(status_code=422, detail="Message must not be empty.")
+
+        async with _locked_command(shared_command_lock):
+            online = await is_groq_reachable()
+            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=1.5)) as client:
+                reply, language, used_online_brain = await _reply_to_command(
+                    command,
+                    online,
+                    brain,
+                    client,
+                    monitor,
+                    automation,
+                )
+            if speak:
+                await speak_aloud(reply, language, online=used_online_brain)
+        return {"reply": reply}
+
+    @app.get("/health")
+    async def health():
+        return {"status": "ok"}
+
+    @app.post("/api/phone/command")
+    async def phone_command(
+        request: PhoneCommandRequest,
+        authorization: str | None = Header(default=None),
+    ):
+        _authorize_phone_bridge(authorization)
+        return await run_command(request.message, speak=True)
+
+    @app.post("/api/chat")
+    async def chat(
+        request: PhoneCommandRequest,
+        authorization: str | None = Header(default=None),
+    ):
+        _authorize_phone_bridge(authorization)
+        return await run_command(request.message, speak=False)
+
+    @app.get("/api/phone/next")
+    async def next_phone_action(authorization: str | None = Header(default=None)):
+        _authorize_phone_bridge(authorization)
+        action = await asyncio.to_thread(pop_phone_action)
+        if action is None:
+            return {"has_action": False}
+        return {"has_action": True, **action}
+
+    return app
+
+
+def _local_wifi_ipv4() -> str:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("8.8.8.8", 80))
+        address = probe.getsockname()[0]
+        if address and not address.startswith("127."):
+            return address
+    except OSError:
+        pass
+    finally:
+        probe.close()
+
+    try:
+        for result in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            address = result[4][0]
+            if address and not address.startswith("127."):
+                return address
+    except OSError:
+        pass
+    return "127.0.0.1"
+
+
+async def _start_phone_bridge(app: FastAPI) -> tuple[uvicorn.Server, threading.Thread]:
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host="0.0.0.0",
+            port=PHONE_BRIDGE_PORT,
+            log_level="warning",
+        )
+    )
+    server_thread = threading.Thread(
+        target=server.run,
+        name="wing-phone-bridge",
+        daemon=True,
+    )
+    server_thread.start()
+
+    for _ in range(50):
+        if server.started or not server_thread.is_alive():
+            break
+        await asyncio.sleep(0.1)
+    if not server.started:
+        server.should_exit = True
+        await asyncio.to_thread(server_thread.join, 2.0)
+        raise RuntimeError(f"Phone Bridge could not bind to 0.0.0.0:{PHONE_BRIDGE_PORT}.")
+
+    print(
+        f"[Phone Bridge] Listening at "
+        f"http://{_local_wifi_ipv4()}:{PHONE_BRIDGE_PORT}/api/phone/command"
+    )
+    if len(settings.phone_bridge_token.strip()) >= MIN_PHONE_BRIDGE_TOKEN_LENGTH:
+        print("[Phone Bridge] Bearer-token authentication is enabled.")
+    else:
+        print("[Phone Bridge] Set PHONE_BRIDGE_TOKEN in .env (32+ characters) to enable command routes.")
+    return server, server_thread
+
+
 async def _listen_and_transcribe(
     groq_client: httpx.AsyncClient,
     noise_floor: AmbientNoiseFloor,
@@ -731,26 +897,19 @@ async def wing_loop() -> None:
     productivity = ProductivityManager(memory)
     automation = ComputerAutomation(security)
     brain = AIEngine(memory, monitor, web, files, productivity, automation)
-    noise_floor = await asyncio.to_thread(calibrate_noise_floor, 1.5)
-    print(
-        f"WING HEADLESS ONLINE (input: {TARGET_SAMPLE_RATE}Hz mono; "
-        f"speech threshold: {noise_floor.threshold:.4f}) — Listening for 'Hey Wing'..."
-    )
-    print(f"[Offline STT] {offline_stt_status()}")
-
+    command_lock = threading.Lock()
+    phone_server: uvicorn.Server | None = None
+    phone_server_thread: threading.Thread | None = None
     try:
-        try:
-            from plugins.vision_tools import detect_user_presence
-
-            presence = await detect_user_presence(save_snapshot=False)
-            if presence.get("success") and presence.get("data", {}).get("detected"):
-                user_label = presence["data"].get("recognized_user") or "Sir Shashank"
-                greeting = f"Visual recognition confirmed. Welcome back, {user_label}. Systems are operational."
-            else:
-                greeting = "Voice calibration complete, Sir Shashank. Listening for Hey Wing."
-        except Exception as exc:
-            print(f"[Vision] Presence check unavailable: {exc}")
-            greeting = "Voice calibration complete, Sir Shashank. Listening for Hey Wing."
+        bridge_app = create_phone_bridge_app(brain, monitor, automation, command_lock)
+        phone_server, phone_server_thread = await _start_phone_bridge(bridge_app)
+        noise_floor = await asyncio.to_thread(calibrate_noise_floor, 1.5)
+        print(
+            f"WING HEADLESS ONLINE (input: {TARGET_SAMPLE_RATE}Hz mono; "
+            f"speech threshold: {noise_floor.threshold:.4f}) — Listening for 'Hey Wing'..."
+        )
+        print(f"[Offline STT] {offline_stt_status()}")
+        greeting = "Voice calibration complete, Sir Shashank. Listening for Hey Wing."
         await speak_aloud(greeting, "english", online=await is_groq_reachable())
 
         while True:
@@ -776,22 +935,29 @@ async def wing_loop() -> None:
                     continue
 
                 print(f"[COMMAND] {command}")
-                reply, language, used_online_brain = await _reply_to_command(
-                    command,
-                    online_stt,
-                    brain,
-                    ollama_client,
-                    monitor,
-                    automation,
-                )
-                print(f"[WING] {reply}")
-                await speak_aloud(reply, language, online=used_online_brain)
+                async with _locked_command(command_lock):
+                    reply, language, used_online_brain = await _reply_to_command(
+                        command,
+                        online_stt,
+                        brain,
+                        ollama_client,
+                        monitor,
+                        automation,
+                    )
+                    print(f"[WING] {reply}")
+                    await speak_aloud(reply, language, online=used_online_brain)
             except KeyboardInterrupt:
                 break
             except Exception as exc:
                 print(f"[Loop Error] {exc}")
                 await asyncio.sleep(0.4)
     finally:
+        if phone_server is not None:
+            phone_server.should_exit = True
+        if phone_server_thread is not None:
+            await asyncio.to_thread(phone_server_thread.join, 5.0)
+            if phone_server_thread.is_alive():
+                print("[Phone Bridge] Server thread did not stop cleanly.")
         await groq_client.aclose()
         await ollama_client.aclose()
 
