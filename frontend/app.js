@@ -333,25 +333,33 @@ function deactivateAutoVoice() {
 }
 
 el("mic-toggle").addEventListener("click", async () => {
-  state.listening = !state.listening;
+  if (state.listening) deactivateAutoVoice();
+  await setAutoVoiceEnabled(!state.listening);
+});
+
+async function setAutoVoiceEnabled(enabled) {
   const btn = el("mic-toggle");
   const status = el("mic-status");
-  if (state.listening) {
-    try {
-      await activateAutoVoice();
-      btn.textContent = "AUTO MIC: ON";
-      status.innerHTML = 'MIC: <strong class="cyan">AUTO</strong>';
-      el("live-transcript").textContent = "Auto mic active (or hold Spacebar for 100% precision)...";
-    } catch (err) {
-      state.listening = false;
-      el("live-transcript").textContent = `Mic error: ${err.message}`;
-    }
-  } else {
+  if (!enabled) {
+    state.listening = false;
     deactivateAutoVoice();
     btn.textContent = "AUTO MIC: OFF";
     status.innerHTML = 'MIC: <strong class="muted">STANDBY</strong>';
+    return;
   }
-});
+  try {
+    state.listening = true;
+    await activateAutoVoice();
+    btn.textContent = "AUTO MIC: ON";
+    status.innerHTML = 'MIC: <strong class="cyan">AUTO</strong>';
+    el("live-transcript").textContent = "Auto mic active (or hold Spacebar for 100% precision)...";
+  } catch (err) {
+    state.listening = false;
+    btn.textContent = "AUTO MIC: OFF";
+    status.innerHTML = 'MIC: <strong class="muted">STANDBY</strong>';
+    el("live-transcript").textContent = `Mic error: ${err.message}`;
+  }
+}
 
 el("interrupt-btn").addEventListener("click", stopSpeaking);
 
@@ -537,6 +545,28 @@ async function bootstrap() {
   renderMemories(data.memories);
   renderLogs(data.logs);
   appendMessage("ai", "All systems online and calibrated, Sir. At your service.");
+  setAutoVoiceEnabled(true);
+  monitorSourceChanges();
+}
+
+async function monitorSourceChanges() {
+  let version = null;
+  const check = async () => {
+    try {
+      const response = await fetch("/api/version", { cache: "no-store" });
+      if (!response.ok) return;
+      const current = (await response.json()).version;
+      if (version && current !== version) {
+        window.location.reload();
+        return;
+      }
+      version = current;
+    } catch (_) {
+      // The next poll retries while the local backend is restarting.
+    }
+  };
+  await check();
+  setInterval(check, 1500);
 }
 
 bootstrap();

@@ -2,17 +2,25 @@ package com.wing.android
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.provider.ContactsContract
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.Ringtone
+import android.media.RingtoneManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
 import android.security.keystore.KeyGenParameterSpec
@@ -50,6 +58,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private val white = Color.rgb(224, 245, 248)
     private val muted = Color.rgb(125, 163, 173)
     private val worker = Executors.newSingleThreadExecutor()
+    private val handler = Handler(Looper.getMainLooper())
     private lateinit var preferences: SharedPreferences
     private lateinit var transcript: LinearLayout
     private lateinit var transcriptScroll: ScrollView
@@ -63,6 +72,14 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var pendingSpeech = false
+    private var activeRing: Ringtone? = null
+
+    private val queuePoll = object : Runnable {
+        override fun run() {
+            pollPhoneQueue()
+            handler.postDelayed(this, QUEUE_POLL_MS)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -75,8 +92,28 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         buildInterface()
         addMessage("WING", "Mobile link ready. Choose a mode, then send a command or use voice input.", cyan)
         refreshModeUi()
-        updateStatus("LINK STANDBY", false)
+        updateStatus("OFFLINE", false)
         syncModeToServer(mode)
+        window.decorView.postDelayed({ requestVoiceInput() }, 900)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        handler.removeCallbacks(queuePoll)
+        handler.post(queuePoll)
+    }
+
+    override fun onPause() {
+        handler.removeCallbacks(queuePoll)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        activeRing?.stop()
+        worker.shutdownNow()
+        tts?.shutdown()
+        super.onDestroy()
     }
 
     private fun buildInterface() {
@@ -97,18 +134,11 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
             setTextColor(cyan)
         }
-        val subtitle = TextView(this).apply {
-            text = "  //  MOBILE LINK"
-            textSize = 11f
-            letterSpacing = 0.12f
-            typeface = Typeface.MONOSPACE
-            setTextColor(muted)
-        }
         header.addView(brand)
-        header.addView(subtitle)
         statusLabel = TextView(this).apply {
-            textSize = 10f
-            letterSpacing = 0.08f
+            text = "OFFLINE"
+            textSize = 9f
+            letterSpacing = 0.04f
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
             typeface = Typeface.MONOSPACE
             setTextColor(blue)
@@ -116,7 +146,6 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         header.addView(statusLabel, LinearLayout.LayoutParams(0, dp(36), 1f))
         root.addView(header, LinearLayout.LayoutParams(-1, dp(42)))
 
-        root.addView(label("CONTROL MODE"), LinearLayout.LayoutParams(-1, dp(24)))
         val modes = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(4), dp(4), dp(4), dp(4))
@@ -144,7 +173,15 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         modeButtons = modeMap
         root.addView(modes, LinearLayout.LayoutParams(-1, dp(48)))
 
-        root.addView(label("COMMAND STREAM"), LinearLayout.LayoutParams(-1, dp(28)))
+        val reactor = hudButton("W I N G\nTAP TO SPEAK", cyan).apply {
+            textSize = 22f
+            letterSpacing = 0.14f
+            setOnClickListener { requestVoiceInput() }
+        }
+        root.addView(reactor, LinearLayout.LayoutParams(-1, dp(120)).apply {
+            setMargins(0, dp(8), 0, dp(8))
+        })
+        root.addView(label("RECENT COMMANDS"), LinearLayout.LayoutParams(-1, dp(24)))
         transcriptScroll = ScrollView(this).apply {
             isFillViewport = true
             clipToPadding = false
@@ -160,18 +197,21 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             weight = 1f
         })
 
-        root.addView(label("QUICK ACTIONS"), LinearLayout.LayoutParams(-1, dp(28)))
+        root.addView(label("QUICK ACTIONS"), LinearLayout.LayoutParams(-1, dp(24)))
         val actionRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         listOf(
-            listOf("WHATSAPP", "Open WhatsApp"),
-            listOf("BRAVE", "Open Brave"),
-            listOf("YOUTUBE", "Open YouTube"),
-            listOf("SYSTEM STATUS", "System Status")
+            listOf("WHATSAPP", "Open WhatsApp on phone"),
+            listOf("BRAVE", "Open Brave on phone"),
+            listOf("YOUTUBE", "Open YouTube on phone"),
+            listOf("RING PC / PHONE", "Ring my phone")
         ).chunked(2).forEach { rowActions ->
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             rowActions.forEach { action ->
                 val button = hudButton(action[0], cyan)
-                button.setOnClickListener { dispatchCommand(action[1]) }
+                button.setOnClickListener {
+                    if (action[0] == "RING PC / PHONE") showRingChoices()
+                    else dispatchCommand(action[1])
+                }
                 row.addView(button, LinearLayout.LayoutParams(0, dp(43), 1f).apply {
                     setMargins(dp(3), dp(3), dp(3), dp(3))
                 })
@@ -204,40 +244,24 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         composer.addView(input, LinearLayout.LayoutParams(0, dp(48), 1f).apply {
             setMargins(0, 0, dp(6), 0)
         })
-        val voiceButton = hudButton("MIC", blue).apply {
-            setOnClickListener { requestVoiceInput() }
-        }
-        composer.addView(voiceButton, LinearLayout.LayoutParams(dp(54), dp(48)).apply {
-            setMargins(0, 0, dp(6), 0)
-        })
         val sendButton = hudButton("SEND", cyan).apply {
             setOnClickListener { sendTypedCommand() }
         }
         composer.addView(sendButton, LinearLayout.LayoutParams(dp(68), dp(48)))
         root.addView(composer, LinearLayout.LayoutParams(-1, dp(54)))
 
-        root.addView(hudButton("OPEN LIVE LAPTOP HUD  ↻", cyan).apply {
-            setOnClickListener {
-                startActivity(Intent(this@MainActivity, LiveHudActivity::class.java))
-            }
-        }, LinearLayout.LayoutParams(-1, dp(40)).apply {
-            setMargins(0, dp(4), 0, dp(2))
-        })
-
         val settingsToggle = TextView(this).apply {
-            text = "▸  SERVER & TOKEN PREFERENCES"
-            textSize = 11f
-            letterSpacing = 0.08f
+            text = "⚙"
+            textSize = 17f
             typeface = Typeface.MONOSPACE
             setTextColor(muted)
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
             setOnClickListener {
                 val opening = settingsPanel.visibility != View.VISIBLE
                 settingsPanel.visibility = if (opening) View.VISIBLE else View.GONE
-                text = if (opening) "▾  SERVER & TOKEN PREFERENCES" else "▸  SERVER & TOKEN PREFERENCES"
             }
         }
-        root.addView(settingsToggle, LinearLayout.LayoutParams(-1, dp(38)))
+        root.addView(settingsToggle, LinearLayout.LayoutParams(-1, dp(30)))
         settingsPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(11), dp(8), dp(11), dp(10))
@@ -286,6 +310,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             setMargins(dp(5), dp(7), 0, 0)
         })
         settingsPanel.addView(settingsActions)
+        settingsPanel.visibility = View.GONE
         root.addView(settingsPanel, LinearLayout.LayoutParams(-1, -2))
 
         setContentView(root)
@@ -350,7 +375,206 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     private fun dispatchCommand(command: String) {
         addMessage("YOU", command, white)
+        val phoneCommand = parsePhoneTargetCommand(command)
+        if (phoneCommand != null) {
+            executePhoneAction(phoneCommand, acknowledge = false)
+            return
+        }
         sendToServer(command)
+    }
+
+    private fun showRingChoices() {
+        AlertDialog.Builder(this)
+            .setTitle("Ring")
+            .setItems(arrayOf("This phone", "Connected PC")) { _, choice ->
+                dispatchCommand(if (choice == 0) "ring my phone" else "ring PC")
+            }
+            .show()
+    }
+
+    private fun parsePhoneTargetCommand(command: String): JSONObject? {
+        val text = command.trim()
+        if (text.matches(Regex("ring\\s+(?:my\\s+)?phone[.!]?", RegexOption.IGNORE_CASE))) {
+            return JSONObject().put("action", "ring_phone").put("target", "phone")
+        }
+        val open = Regex(
+            "(?:open|launch|start)\\s+(.+?)\\s+on\\s+(?:my\\s+)?(?:phone|mobile)[.!]?",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(text)
+        if (open != null) {
+            val target = open.groupValues[1].trim()
+            val action = if (target.equals("camera", true)) "open_camera" else "open_app"
+            return JSONObject().put("action", action).put("target", target)
+        }
+        val call = Regex(
+            "call\\s+(.+?)\\s+on\\s+(?:my\\s+)?(?:phone|mobile)[.!]?",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(text)
+        if (call != null) return JSONObject().put("action", "call_contact").put("target", call.groupValues[1].trim())
+
+        val whatsapp = Regex(
+            "send\\s+whatsapp\\s+on\\s+(?:my\\s+)?(?:phone|mobile)\\s+to\\s+(.+?)\\s+(?:saying|with message)\\s+(.+)",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(text)
+        if (whatsapp != null) {
+            return JSONObject()
+                .put("action", "whatsapp_message")
+                .put("target", whatsapp.groupValues[1].trim())
+                .put("extra", whatsapp.groupValues[2].trim())
+        }
+        return null
+    }
+
+    private fun pollPhoneQueue() {
+        val token = decryptToken()
+        if (token.isBlank()) return
+        worker.execute {
+            var connection: HttpURLConnection? = null
+            try {
+                val server = findReachableServer() ?: return@execute
+                connection = (URL("$server/api/phone/pending").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 2_500
+                    readTimeout = 2_500
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
+                if (connection.responseCode !in 200..299) {
+                    throw IllegalStateException("Phone queue returned HTTP ${connection.responseCode}")
+                }
+                val payload = connection.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                val response = JSONObject(payload)
+                val action = response.optJSONObject("action")
+                if (response.optBoolean("has_action") && action != null) {
+                    runOnUiThread { executePhoneAction(action, acknowledge = true) }
+                } else {
+                    runOnUiThread {
+                        updateStatus(if (server == USB_SERVER) "USB" else "WI-FI", true)
+                    }
+                }
+            } catch (_: Exception) {
+                runOnUiThread { updateStatus("OFFLINE", false) }
+            } finally {
+                connection?.disconnect()
+            }
+        }
+    }
+
+    private fun executePhoneAction(action: JSONObject, acknowledge: Boolean) {
+        val name = action.optString("action")
+        val target = action.optString("target")
+        val extra = action.optString("extra")
+        var success = true
+        var message = ""
+        try {
+            when (name) {
+                "open_app" -> {
+                    val app = when (target.lowercase(Locale.ROOT)) {
+                        "whatsapp" -> "com.whatsapp" to "WhatsApp"
+                        "brave" -> "com.brave.browser" to "Brave"
+                        "youtube" -> "com.google.android.youtube" to "YouTube"
+                        "spotify" -> "com.spotify.music" to "Spotify"
+                        "maps", "google maps" -> "com.google.android.apps.maps" to "Maps"
+                        else -> null
+                    }
+                    if (app == null) {
+                        success = false
+                        message = "That app is not in the phone's allowed app list."
+                    } else {
+                        val launch = packageManager.getLaunchIntentForPackage(app.first)
+                        if (launch == null) {
+                            success = false
+                            message = "${app.second} is not installed."
+                        } else {
+                            startActivity(launch)
+                            message = "Opening ${app.second}."
+                        }
+                    }
+                }
+                "open_camera" -> {
+                    startActivity(Intent(MediaStore.ACTION_IMAGE_CAPTURE))
+                    message = "Opening the camera."
+                }
+                "ring_phone" -> {
+                    activeRing?.stop()
+                    activeRing = RingtoneManager.getRingtone(
+                        this,
+                        RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
+                    )
+                    activeRing?.play()
+                    handler.postDelayed({ activeRing?.stop() }, PHONE_RING_DURATION_MS)
+                    message = "Ringing this phone for a few seconds."
+                }
+                "call_contact" -> {
+                    if (target.matches(Regex("\\+?[0-9][0-9\\s().-]*"))) {
+                        startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(target)}")))
+                        message = "Dialer opened. Review the number and confirm the call."
+                    } else {
+                        val picker = Intent(Intent.ACTION_PICK, ContactsContract.CommonDataKinds.Phone.CONTENT_URI)
+                        picker.putExtra(Intent.EXTRA_TITLE, "Select $target to review the call")
+                        startActivityForResult(picker, REQUEST_PHONE_CONTACT)
+                        message = "Select the matching contact; WING will open the dialer for your confirmation."
+                    }
+                }
+                "whatsapp_message" -> {
+                    val query = buildString {
+                        if (target.matches(Regex("\\+?[0-9][0-9\\s().-]*"))) {
+                            append("phone=").append(target.filter { it.isDigit() })
+                            append('&')
+                        }
+                        append("text=").append(java.net.URLEncoder.encode(extra, "UTF-8"))
+                    }
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://api.whatsapp.com/send?$query")))
+                    message = "WhatsApp opened with a draft. Review and send it yourself."
+                }
+                else -> {
+                    success = false
+                    message = "Unsupported phone action: $name"
+                }
+            }
+        } catch (error: Exception) {
+            success = false
+            message = error.message ?: "Android could not complete that action."
+        }
+        showReply(message, success)
+        val actionId = action.optString("action_id")
+        if (acknowledge && actionId.isNotBlank()) {
+            reportPhoneAction(actionId, success, message)
+        }
+    }
+
+    private fun reportPhoneAction(actionId: String, success: Boolean, message: String) {
+        val token = decryptToken()
+        if (token.isBlank()) return
+        worker.execute {
+            var connection: HttpURLConnection? = null
+            try {
+                val server = findReachableServer() ?: return@execute
+                connection = (URL("$server/api/phone/result").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 3_000
+                    readTimeout = 3_000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
+                val body = JSONObject()
+                    .put("action_id", actionId)
+                    .put("success", success)
+                    .put("result", message)
+                    .toString()
+                    .toByteArray(StandardCharsets.UTF_8)
+                connection.outputStream.use { it.write(body) }
+                if (connection.responseCode !in 200..299) {
+                    throw IllegalStateException("Phone result endpoint returned HTTP ${connection.responseCode}")
+                }
+            } catch (error: Exception) {
+                runOnUiThread {
+                    addMessage("LINK", error.message ?: "Could not acknowledge the phone command.", muted)
+                }
+            } finally {
+                connection?.disconnect()
+            }
+        }
     }
 
     private fun syncModeToServer(selectedMode: Mode) {
@@ -410,6 +634,9 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 runOnUiThread {
                     updateStatus("WING ONLINE", true)
                     showReply(reply, true, language)
+                    response.optJSONObject("phone_action")?.let {
+                        executePhoneAction(it, acknowledge = false)
+                    }
                 }
             } catch (error: Exception) {
                 val reason = error.message ?: "Connection failed"
@@ -516,6 +743,9 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private fun handleLocally(command: String, queueUnsupported: Boolean = true) {
         val normalized = command.lowercase(Locale.ROOT)
         when {
+            normalized.contains("open camera") -> {
+                executePhoneAction(JSONObject().put("action", "open_camera"), acknowledge = false)
+            }
             normalized.startsWith("open whatsapp") || normalized.startsWith("launch whatsapp") ->
                 launchPackage("com.whatsapp", "WhatsApp")
             normalized.startsWith("open brave") || normalized.startsWith("launch brave") ->
@@ -630,6 +860,27 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         if (requestCode == REQUEST_SPEECH && resultCode == RESULT_OK) {
             val spoken = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
             if (!spoken.isNullOrBlank()) dispatchCommand(spoken)
+        } else if (requestCode == REQUEST_PHONE_CONTACT && resultCode == RESULT_OK) {
+            val contactUri = data?.data
+            if (contactUri != null) {
+                try {
+                    contentResolver.query(
+                        contactUri,
+                        arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                        null,
+                        null,
+                        null,
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val number = cursor.getString(0)
+                            startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(number)}")))
+                            showReply("Dialer opened. Review the number and confirm the call.", true)
+                        }
+                    }
+                } catch (error: Exception) {
+                    showReply(error.message ?: "Could not read the selected contact.", false)
+                }
+            }
         }
     }
 
@@ -732,13 +983,6 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         }
     }
 
-    override fun onDestroy() {
-        tts?.stop()
-        tts?.shutdown()
-        worker.shutdownNow()
-        super.onDestroy()
-    }
-
     private fun rounded(color: Int, radiusDp: Int, stroke: Int? = null): GradientDrawable =
         GradientDrawable().apply {
             setColor(color)
@@ -751,11 +995,15 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     companion object {
         private const val REQUEST_AUDIO = 410
         private const val REQUEST_SPEECH = 411
+        private const val REQUEST_PHONE_CONTACT = 412
         private const val KEY_MODE = "mode"
         private const val KEY_SERVER = "server"
         private const val KEY_TOKEN_CIPHER = "token_cipher"
         private const val KEY_TOKEN_IV = "token_iv"
         private const val KEY_OFFLINE_QUEUE = "offline_command_queue"
         private const val KEY_ALIAS = "wing_phone_bearer_key"
+        private const val QUEUE_POLL_MS = 2_500L
+        private const val PHONE_RING_DURATION_MS = 12_000L
+        private const val USB_SERVER = "http://127.0.0.1:8000"
     }
 }

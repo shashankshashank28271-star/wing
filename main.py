@@ -1,11 +1,16 @@
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import secrets
 import shutil
 import socket
 import subprocess
+import threading
+import time
+from urllib.error import URLError
+from urllib.request import urlopen
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
@@ -61,6 +66,15 @@ def _local_wifi_ipv4() -> str:
     finally:
         probe.close()
     return "127.0.0.1"
+
+
+def _existing_wing_server() -> bool:
+    try:
+        with urlopen(f"http://127.0.0.1:{settings.port}/health", timeout=1) as response:
+            payload = json.load(response)
+            return response.status == 200 and isinstance(payload, dict) and payload.get("status") == "ok"
+    except (OSError, URLError, ValueError, TimeoutError):
+        return False
 
 
 def _ensure_phone_bridge_token() -> str:
@@ -196,7 +210,7 @@ async def lifespan(app: FastAPI):
     bridge_token = settings.phone_bridge_token.strip()
     print(f"[Phone Bridge] http://{_local_wifi_ipv4()}:{settings.port}/api/phone/command")
     if len(bridge_token) >= 32:
-        print(f"[Phone Bridge] Authorization: Bearer {bridge_token}")
+        print("[Phone Bridge] Authenticated phone control is ready.")
     else:
         print("[Phone Bridge] Configure PHONE_BRIDGE_TOKEN (32+ characters) to enable Android commands.")
     task = asyncio.create_task(telemetry_loop())
@@ -235,6 +249,12 @@ class ModeRequest(BaseModel):
 
 class LanguageRequest(BaseModel):
     language: str
+
+
+class PhoneResultRequest(BaseModel):
+    action_id: str
+    success: bool
+    result: str = ""
 
 
 @app.get("/")
@@ -371,19 +391,38 @@ async def delete_memory(key: str):
 @app.get("/api/phone/next")
 async def get_next_phone_action(authorization: str | None = Header(default=None)):
     _authorize_phone_bridge(authorization)
-    import json
-    q_file = settings.data_dir / "phone_actions.json"
-    if not q_file.exists():
-        return {"has_action": False}
-    try:
-        queue = json.loads(q_file.read_text(encoding="utf-8"))
-        if not queue:
-            return {"has_action": False}
-        cmd = queue.pop(0)
-        q_file.write_text(json.dumps(queue, indent=2), encoding="utf-8")
-        return {"has_action": True, **cmd}
-    except Exception:
-        return {"has_action": False}
+    from plugins.phone_bridge import pop_phone_action
+
+    action = pop_phone_action(settings.data_dir / "phone_actions.json")
+    return {"has_action": action is not None, **(action or {})}
+
+
+@app.get("/api/phone/pending")
+async def get_pending_phone_action(authorization: str | None = Header(default=None)):
+    _authorize_phone_bridge(authorization)
+    from plugins.phone_bridge import get_pending_phone_action
+
+    action = get_pending_phone_action(settings.data_dir / "phone_actions.json")
+    return {"has_action": action is not None, "action": action}
+
+
+@app.post("/api/phone/result")
+async def post_phone_action_result(
+    req: PhoneResultRequest,
+    authorization: str | None = Header(default=None),
+):
+    _authorize_phone_bridge(authorization)
+    from plugins.phone_bridge import record_phone_action_result
+
+    recorded = record_phone_action_result(
+        req.action_id,
+        req.success,
+        req.result,
+        settings.data_dir / "phone_actions.json",
+    )
+    if not recorded:
+        raise HTTPException(status_code=404, detail="Phone command was not found or was already completed.")
+    return {"status": "recorded", "action_id": req.action_id}
 
 
 @app.post("/api/phone/command")
@@ -394,17 +433,11 @@ async def phone_voice_command(
     _authorize_phone_bridge(authorization)
     result = await ai_eng.chat(req.message)
     tts = await voice_eng.synthesize(result["reply"], result.get("turn_language", "english"))
-    import json
-    q_file = settings.data_dir / "phone_actions.json"
     phone_action = None
-    if q_file.exists():
-        try:
-            queue = json.loads(q_file.read_text(encoding="utf-8"))
-            if queue:
-                phone_action = queue.pop(0)
-                q_file.write_text(json.dumps(queue, indent=2), encoding="utf-8")
-        except Exception:
-            pass
+    if "control_android_phone" not in result.get("tools_used", []):
+        from plugins.phone_bridge import pop_phone_action
+
+        phone_action = pop_phone_action(settings.data_dir / "phone_actions.json")
     return {
         "reply": result["reply"],
         "language": result.get("turn_language", "english"),
@@ -428,18 +461,46 @@ async def websocket_hub(ws: WebSocket):
 
 
 if __name__ == "__main__":
+    import webview
     import uvicorn
-    uvicorn.run(
-        "main:app",
-        host=settings.host,
-        port=settings.port,
-        reload=True,
-        reload_dirs=[str(BASE_DIR)],
-        reload_includes=["*.py", "*.html", "*.js", "*.css"],
-        reload_excludes=[
-            "**/.venv/**",
-            "**/data/**",
-            "**/WING_Android/**",
-            "**/__pycache__/**",
-        ],
+
+    server = None
+    server_thread = None
+    if not _existing_wing_server():
+        server = uvicorn.Server(
+            uvicorn.Config(
+                app,
+                host=settings.host,
+                port=settings.port,
+                reload=False,
+                log_level="info",
+            )
+        )
+        server_thread = threading.Thread(target=server.run, name="wing-api", daemon=True)
+        server_thread.start()
+        startup_deadline = time.monotonic() + 15
+        while not server.started and server_thread.is_alive() and time.monotonic() < startup_deadline:
+            time.sleep(0.1)
+        if not server.started:
+            existing_server = _existing_wing_server()
+            server.should_exit = True
+            server_thread.join(timeout=5)
+            if not existing_server:
+                raise RuntimeError(f"WING API did not start on {settings.host}:{settings.port}.")
+            server = None
+            server_thread = None
+
+    window = webview.create_window(
+        "WING",
+        f"http://127.0.0.1:{settings.port}",
+        width=1480,
+        height=920,
+        min_size=(960, 640),
+        background_color="#040f15",
     )
+    try:
+        webview.start(icon=str(BASE_DIR / "wing.ico"))
+    finally:
+        if server is not None and server_thread is not None:
+            server.should_exit = True
+            server_thread.join(timeout=10)

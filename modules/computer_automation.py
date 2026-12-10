@@ -573,6 +573,9 @@ def _parse_direct_action(command: str) -> DirectCommandAction | None:
     if match:
         return DirectCommandAction("mute", value="true" if match.group(1).casefold() == "mute" else "false")
 
+    if re.fullmatch(r"(?:ring|locate)\s+(?:my\s+)?(?:pc|computer|laptop)", command, flags=re.IGNORECASE):
+        return DirectCommandAction("ring_computer")
+
     match = re.match(r"^(?:open|launch|start)\s+(.+)$", command, flags=re.IGNORECASE)
     if match:
         raw_target = match.group(1).strip()
@@ -738,6 +741,9 @@ class ComputerAutomation:
             elif action.kind == "mute":
                 tool_names.append("set_volume_mute")
                 results.append(await self.set_volume_mute(action.value == "true"))
+            elif action.kind == "ring_computer":
+                tool_names.append("ring_computer")
+                results.append(self.ring_computer())
 
             if results[-1].success is False:
                 break
@@ -749,6 +755,17 @@ class ComputerAutomation:
             message=" ".join(completed),
             error=next((result.error for result in results if result.error), None),
         )
+
+    def ring_computer(self) -> ActionResult:
+        if os.name != "nt":
+            return ActionResult(success=False, message="Computer ringing is only available on Windows.")
+        try:
+            import winsound
+
+            winsound.MessageBeep(winsound.MB_ICONASTERISK)
+        except (OSError, RuntimeError) as exc:
+            return ActionResult(success=False, message="Could not play the computer alert.", error=str(exc))
+        return ActionResult(success=True, message="Playing an alert on this computer, Sir.")
 
     async def _authorize_local_action(
         self,

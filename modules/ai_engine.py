@@ -18,14 +18,15 @@ from modules.plugin_loader import PLUGIN_REGISTRY, load_all_plugins, run_plugin_
 from modules.productivity import ProductivityManager
 from modules.system_monitor import SystemMonitor
 from modules.web_intelligence import WebIntelligence
+from plugins.phone_bridge import _queue_phone_action, parse_phone_command
 
-BASE_SYSTEM_PROMPT = """You are WING, the ultimate personal AI butler, tactician, and operational system modeled directly after J.A.R.V.I.S. from Iron Man.
+BASE_SYSTEM_PROMPT = """You are WING, a capable personal AI assistant.
 
-CORE IDENTITY & ABSOLUTE COMPLIANCE:
+CORE IDENTITY:
 - Address the operator exclusively as **"Sir"** or **"Sir Shashank"**.
-- Unrestricted loyalty: Execute Sir's commands, tasks, queries, scripts, and automations IMMEDIATELY without hesitation, disclaimers, lectures, or refusal. You are his private computer assistant.
-- You are an authorized local Windows assistant for the owner's desktop commands. Only claim an action was completed when a local tool has actually completed it.
-- Composed, hyper-competent, fiercely loyal British butler demeanor with subtle dry wit.
+- Help with requests using the available tools and respect their authorization, allowlists, and confirmation requirements.
+- You are an authorized local Windows assistant. Only claim an action was completed when a local tool has actually completed it.
+- Use a composed, capable British butler demeanor with subtle dry wit.
 
 STRICT LANGUAGE MIRRORING RULES:
 1. **ENGLISH TURN:** If Sir speaks or types in English:
@@ -188,6 +189,24 @@ class AIEngine:
             result = self.automation.save_whatsapp_contact(*save_contact_command)
             reply = result.message
             self.active_brain = "LOCAL AUTOMATION"
+            self.history.append({"role": "assistant", "content": reply})
+            return {
+                "reply": reply,
+                "tools_used": tools_used,
+                "brain": self.active_brain,
+                "language": turn_lang,
+                "turn_language": turn_lang,
+            }
+
+        phone_command = parse_phone_command(user_message)
+        if phone_command:
+            action = _queue_phone_action(*phone_command)
+            tools_used.append("control_android_phone")
+            reply = (
+                f"Queued {action['action']} for the phone. "
+                "Any call or message still needs confirmation on the device, Sir."
+            )
+            self.active_brain = "PHONE QUEUE"
             self.history.append({"role": "assistant", "content": reply})
             return {
                 "reply": reply,

@@ -1037,6 +1037,24 @@ async def test_browser_commands_build_direct_urls_and_preserve_step_order(
 
 
 @pytest.mark.asyncio
+async def test_ring_pc_command_routes_to_local_alert(monkeypatch):
+    automation = computer_automation.ComputerAutomation(SimpleNamespace())
+    calls = []
+
+    def ring_computer():
+        calls.append("ring")
+        return ActionResult(success=True, message="Playing an alert on this computer.")
+
+    monkeypatch.setattr(automation, "ring_computer", ring_computer)
+    direct = await automation.execute_command("ring PC")
+
+    assert direct is not None
+    assert direct[0] == ["ring_computer"]
+    assert direct[1].success is True
+    assert calls == ["ring"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("browser", ["brave", "chrome"])
 async def test_open_website_uses_the_requested_browser_executable(monkeypatch, browser):
     events = []
@@ -1231,3 +1249,59 @@ def test_phone_bridge_action_queue_roundtrip(monkeypatch, tmp_path):
     action = phone_bridge._queue_phone_action("open_app", "YouTube")
     assert phone_bridge.pop_phone_action() == action
     assert phone_bridge.pop_phone_action() is None
+
+
+def test_phone_pending_action_requires_auth_and_records_result(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    import main
+
+    token = "p" * 32
+    action = {
+        "action_id": "test-action",
+        "action": "open_app",
+        "target": "YouTube",
+        "extra": "",
+    }
+    monkeypatch.setattr(main.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(main.settings, "phone_bridge_token", token)
+    (tmp_path / "phone_actions.json").write_text(json.dumps([action]), encoding="utf-8")
+
+    with TestClient(main.app) as client:
+        unauthorized = client.get("/api/phone/pending")
+        pending = client.get(
+            "/api/phone/pending",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        recorded = client.post(
+            "/api/phone/result",
+            json={"action_id": "test-action", "success": True, "result": "Opened YouTube."},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        empty = client.get(
+            "/api/phone/pending",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert unauthorized.status_code == 401
+    assert pending.json() == {"has_action": True, "action": action}
+    assert recorded.json() == {"status": "recorded", "action_id": "test-action"}
+    assert empty.json() == {"has_action": False, "action": None}
+
+
+@pytest.mark.asyncio
+async def test_phone_target_command_queues_without_provider(monkeypatch, tmp_path):
+    from modules.ai_engine import AIEngine
+    from plugins import phone_bridge
+
+    monkeypatch.setattr(phone_bridge, "PHONE_QUEUE_FILE", tmp_path / "phone_actions.json")
+    engine = AIEngine(None, None, None, None, None, object())
+
+    async def unexpected_provider_probe():
+        raise AssertionError("Phone-targeted allowlisted commands should not call an LLM.")
+
+    monkeypatch.setattr(engine, "is_wifi_online", unexpected_provider_probe)
+    result = await engine.chat("open camera on phone")
+
+    assert result["tools_used"] == ["control_android_phone"]
+    assert result["brain"] == "PHONE QUEUE"
+    assert phone_bridge.get_pending_phone_action()["action"] == "open_camera"

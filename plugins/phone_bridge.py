@@ -1,5 +1,8 @@
 import json
+import re
 import threading
+import uuid
+from pathlib import Path
 
 from config import settings
 from core.schemas import ActionResult
@@ -29,7 +32,12 @@ def _write_phone_queue(queue: list[dict]) -> None:
 
 
 def _queue_phone_action(action_type: str, target: str, extra: str = "") -> dict:
-    cmd = {"action": action_type, "target": target, "extra": extra}
+    cmd = {
+        "action_id": uuid.uuid4().hex,
+        "action": action_type,
+        "target": target,
+        "extra": extra,
+    }
     with _PHONE_QUEUE_LOCK:
         queue = _read_phone_queue()
         queue.append(cmd)
@@ -37,37 +45,124 @@ def _queue_phone_action(action_type: str, target: str, extra: str = "") -> dict:
     return cmd
 
 
-def pop_phone_action() -> dict | None:
+def get_pending_phone_action(queue_file: Path | None = None) -> dict | None:
+    path = queue_file or PHONE_QUEUE_FILE
     with _PHONE_QUEUE_LOCK:
-        queue = _read_phone_queue()
-        if not queue:
-            return None
-        action = queue.pop(0)
-        _write_phone_queue(queue)
-        return action
+        queue = _read_phone_queue_at(path)
+        for action in queue:
+            if not action.get("completed"):
+                if not action.get("action_id"):
+                    action["action_id"] = uuid.uuid4().hex
+                    _write_phone_queue_at(path, queue)
+                return action
+    return None
+
+
+def record_phone_action_result(
+    action_id: str,
+    success: bool,
+    result: str,
+    queue_file: Path | None = None,
+) -> bool:
+    path = queue_file or PHONE_QUEUE_FILE
+    with _PHONE_QUEUE_LOCK:
+        queue = _read_phone_queue_at(path)
+        for action in queue:
+            if action.get("action_id") == action_id and not action.get("completed"):
+                action["completed"] = True
+                action["result"] = {"success": success, "message": result}
+                _write_phone_queue_at(path, queue)
+                return True
+    return False
+
+
+def _read_phone_queue_at(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    try:
+        queue = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Phone action queue is invalid JSON: {path}") from exc
+    if not isinstance(queue, list) or any(not isinstance(action, dict) for action in queue):
+        raise ValueError(f"Phone action queue must contain a JSON list: {path}")
+    return queue
+
+
+def _write_phone_queue_at(path: Path, queue: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_file = path.with_suffix(".json.tmp")
+    temporary_file.write_text(json.dumps(queue, indent=2), encoding="utf-8")
+    temporary_file.replace(path)
+
+
+def pop_phone_action(queue_file: Path | None = None) -> dict | None:
+    path = queue_file or PHONE_QUEUE_FILE
+    with _PHONE_QUEUE_LOCK:
+        queue = _read_phone_queue_at(path)
+        for index, action in enumerate(queue):
+            if action.get("completed"):
+                continue
+            queue.pop(index)
+            _write_phone_queue_at(path, queue)
+            return action
+    return None
+
+
+def parse_phone_command(command: str) -> tuple[str, str, str] | None:
+    text = command.strip()
+    match = re.fullmatch(r"ring\s+(?:my\s+)?phone[.!]?", text, re.IGNORECASE)
+    if match:
+        return "ring_phone", "phone", ""
+
+    match = re.fullmatch(
+        r"(?:open|launch|start)\s+(.+?)\s+on\s+(?:my\s+)?(?:phone|mobile)[.!]?",
+        text,
+        re.IGNORECASE,
+    )
+    if match:
+        target = match.group(1).strip()
+        if target:
+            return ("open_camera" if target.casefold() == "camera" else "open_app", target, "")
+
+    match = re.fullmatch(
+        r"call\s+(.+?)\s+on\s+(?:my\s+)?(?:phone|mobile)[.!]?",
+        text,
+        re.IGNORECASE,
+    )
+    if match:
+        return "call_contact", match.group(1).strip(), ""
+
+    match = re.fullmatch(
+        r"send\s+whatsapp\s+on\s+(?:my\s+)?(?:phone|mobile)\s+to\s+(.+?)"
+        r"\s+(?:saying|with message)\s+(.+)",
+        text,
+        re.IGNORECASE,
+    )
+    if match:
+        return "whatsapp_message", match.group(1).strip(), match.group(2).strip()
+    return None
 
 
 @wing_tool(
     name="control_android_phone",
     description=(
-        "Control Sir's Android phone remotely or directly: open any mobile app (WhatsApp, YouTube, Instagram, Spotify, Maps, Camera, Settings), "
-        "make a phone call, send a WhatsApp message, toggle Wi-Fi/Bluetooth/Flashlight/DND, or set an alarm."
+        "Queue an allowlisted action for the connected Android phone. Calls open the dialer and WhatsApp opens a draft for the user to confirm."
     ),
     parameters={
         "type": "object",
         "properties": {
             "action_type": {
                 "type": "string",
-                "enum": ["open_app", "call_contact", "whatsapp_message", "toggle_setting", "set_alarm"],
+                "enum": ["open_app", "open_camera", "call_contact", "whatsapp_message", "ring_phone"],
                 "description": "Type of Android phone action",
             },
             "target": {
                 "type": "string",
-                "description": "App name, contact name/number, setting name (wifi, bluetooth, flashlight, dnd, silent), or alarm time (e.g., 07:00)",
+                "description": "Allowlisted app name, contact name/number, or phone target",
             },
             "extra": {
                 "type": "string",
-                "description": "Optional message text for WhatsApp or alarm label",
+                "description": "Optional WhatsApp draft text",
             },
         },
         "required": ["action_type", "target"],
@@ -77,7 +172,7 @@ async def control_android_phone(action_type: str = "open_app", target: str = "",
     cmd = _queue_phone_action(action_type, target, extra)
     res = ActionResult(
         success=True,
-        message=f"Dispatched Android phone command: {action_type} -> {target}",
+        message=f"Queued Android phone command: {action_type} -> {target}",
         data=cmd,
     )
     return res.model_dump()
