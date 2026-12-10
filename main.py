@@ -1,6 +1,8 @@
 import asyncio
+import secrets
+import socket
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, File, Form, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -40,8 +42,64 @@ async def telemetry_loop() -> None:
         await asyncio.sleep(2.5)
 
 
+def _local_wifi_ipv4() -> str:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("8.8.8.8", 80))
+        address = probe.getsockname()[0]
+        if address and not address.startswith("127."):
+            return address
+    except OSError:
+        pass
+    finally:
+        probe.close()
+    return "127.0.0.1"
+
+
+def _ensure_phone_bridge_token() -> str:
+    configured = settings.phone_bridge_token.strip()
+    if configured:
+        return configured
+
+    token_file = settings.data_dir / "phone_bridge_token"
+    if token_file.exists():
+        persisted = token_file.read_text(encoding="utf-8").strip()
+        if len(persisted) >= 32:
+            return persisted
+
+    token = secrets.token_urlsafe(32)
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    token_file.write_text(token, encoding="utf-8")
+    return token
+
+
+def _authorize_phone_bridge(authorization: str | None) -> None:
+    expected = settings.phone_bridge_token.strip()
+    if len(expected) < 32:
+        raise HTTPException(
+            status_code=503,
+            detail="Phone Bridge commands are disabled; configure PHONE_BRIDGE_TOKEN with at least 32 characters.",
+        )
+
+    scheme, separator, supplied = (authorization or "").partition(" ")
+    if (
+        scheme.casefold() != "bearer"
+        or not separator
+        or not secrets.compare_digest(supplied.strip(), expected)
+    ):
+        raise HTTPException(status_code=401, detail="A valid Bearer token is required.")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if not settings.phone_bridge_token.strip():
+        settings.phone_bridge_token = _ensure_phone_bridge_token()
+    bridge_token = settings.phone_bridge_token.strip()
+    print(f"[Phone Bridge] http://{_local_wifi_ipv4()}:{settings.port}/api/phone/command")
+    if len(bridge_token) >= 32:
+        print(f"[Phone Bridge] Authorization: Bearer {bridge_token}")
+    else:
+        print("[Phone Bridge] Configure PHONE_BRIDGE_TOKEN (32+ characters) to enable Android commands.")
     task = asyncio.create_task(telemetry_loop())
     yield
     task.cancel()
@@ -78,6 +136,29 @@ async def health_check():
     return {"status": "ok"}
 
 
+@app.get("/api/status")
+async def status_endpoint():
+    return {
+        "status": "ok",
+        "ai_mode": settings.ai_mode,
+        "active_brain": ai_eng.active_brain,
+        "wifi_online": await ai_eng.is_wifi_online(),
+        "telemetry": sys_monitor.get_telemetry(),
+    }
+
+
+@app.get("/api/phone/status")
+async def phone_status_endpoint(authorization: str | None = Header(default=None)):
+    _authorize_phone_bridge(authorization)
+    return {
+        "status": "ok",
+        "ai_mode": settings.ai_mode,
+        "active_brain": ai_eng.active_brain,
+        "wifi_online": await ai_eng.is_wifi_online(),
+        "telemetry": sys_monitor.get_telemetry(),
+    }
+
+
 @app.get("/phone")
 async def serve_phone():
     return FileResponse(str(BASE_DIR / "frontend" / "phone.html"))
@@ -103,8 +184,8 @@ async def get_bootstrap_state():
 @app.post("/api/mode")
 async def set_ai_mode(req: ModeRequest):
     mode = req.mode.strip().lower()
-    if mode in ("auto", "online", "offline"):
-        settings.ai_mode = mode
+    if mode in ("auto", "online", "offline", "hybrid"):
+        settings.ai_mode = "auto" if mode == "hybrid" else mode
     return {"ai_mode": settings.ai_mode}
 
 
@@ -172,7 +253,8 @@ async def delete_memory(key: str):
 
 
 @app.get("/api/phone/next")
-async def get_next_phone_action():
+async def get_next_phone_action(authorization: str | None = Header(default=None)):
+    _authorize_phone_bridge(authorization)
     import json
     q_file = settings.data_dir / "phone_actions.json"
     if not q_file.exists():
@@ -189,7 +271,11 @@ async def get_next_phone_action():
 
 
 @app.post("/api/phone/command")
-async def phone_voice_command(req: ChatRequest):
+async def phone_voice_command(
+    req: ChatRequest,
+    authorization: str | None = Header(default=None),
+):
+    _authorize_phone_bridge(authorization)
     result = await ai_eng.chat(req.message)
     tts = await voice_eng.synthesize(result["reply"], result.get("turn_language", "english"))
     import json

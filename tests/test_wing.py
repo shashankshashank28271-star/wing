@@ -476,6 +476,29 @@ async def test_ai_engine_routes_whatsapp_without_calling_provider(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_ai_engine_routes_system_status_without_calling_provider(monkeypatch):
+    telemetry = {"cpu_percent": 12, "ram_percent": 35, "disk_percent": 44}
+    brain = headless_wing.AIEngine(
+        None,
+        SimpleNamespace(get_telemetry=lambda: telemetry),
+        None,
+        None,
+        None,
+        SimpleNamespace(),
+    )
+
+    async def unexpected_provider_probe():
+        raise AssertionError("System status must be handled locally.")
+
+    monkeypatch.setattr(brain, "is_wifi_online", unexpected_provider_probe)
+    result = await brain.chat("show system status")
+
+    assert result["tools_used"] == ["get_system_status"]
+    assert result["brain"] == "LOCAL AUTOMATION"
+    assert "CPU 12 percent" in result["reply"]
+
+
+@pytest.mark.asyncio
 async def test_headless_routes_whatsapp_before_online_brain():
     sent = []
 
@@ -594,12 +617,18 @@ def test_health_and_phone_command_endpoints(monkeypatch, tmp_path):
     monkeypatch.setattr(main.ai_eng, "chat", fake_chat)
     monkeypatch.setattr(main.voice_eng, "synthesize", fake_synthesize)
     monkeypatch.setattr(main.settings, "data_dir", tmp_path)
+    token = "p" * 32
+    monkeypatch.setattr(main.settings, "phone_bridge_token", token)
     action = {"action": "open_app", "target": "YouTube", "extra": ""}
     (tmp_path / "phone_actions.json").write_text(json.dumps([action]), encoding="utf-8")
 
     with TestClient(main.app) as client:
         health = client.get("/health")
-        phone = client.post("/api/phone/command", json={"message": "Open YouTube"})
+        phone = client.post(
+            "/api/phone/command",
+            json={"message": "Open YouTube"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
 
     assert health.status_code == 200
     assert health.json() == {"status": "ok"}
@@ -636,6 +665,8 @@ def test_main_whatsapp_routes_bypass_llm(monkeypatch, route):
     async def fake_synthesize(text, language):
         return SimpleNamespace(success=True, data={"audio_base64": "YXVkaW8="})
 
+    token = "m" * 32
+    monkeypatch.setattr(main.settings, "phone_bridge_token", token)
     monkeypatch.setattr(main, "ai_eng", brain)
     monkeypatch.setattr(brain, "is_wifi_online", unexpected_provider_probe)
     monkeypatch.setattr(main.voice_eng, "synthesize", fake_synthesize)
@@ -644,6 +675,7 @@ def test_main_whatsapp_routes_bypass_llm(monkeypatch, route):
         response = client.post(
             route,
             json={"message": "open whatsapp and search yashas and text him to come minecraft"},
+            headers={"Authorization": f"Bearer {token}"} if route == "/api/phone/command" else None,
         )
 
     assert response.status_code == 200
@@ -676,6 +708,8 @@ def test_main_routes_browser_commands_before_provider_selection(monkeypatch, tmp
         return SimpleNamespace(success=True, data={"audio_base64": "YXVkaW8="})
 
     monkeypatch.setattr(main.settings, "data_dir", tmp_path)
+    token = "n" * 32
+    monkeypatch.setattr(main.settings, "phone_bridge_token", token)
     (tmp_path / "phone_actions.json").write_text("[]", encoding="utf-8")
     monkeypatch.setattr(main.settings, "ai_mode", mode)
     monkeypatch.setattr(main.comp_auto, "open_application", open_application)
@@ -684,7 +718,11 @@ def test_main_routes_browser_commands_before_provider_selection(monkeypatch, tmp
     monkeypatch.setattr(main.voice_eng, "synthesize", fake_synthesize)
 
     with TestClient(main.app) as client:
-        response = client.post(route, json={"message": "open brave and search flask tutorial"})
+        response = client.post(
+            route,
+            json={"message": "open brave and search flask tutorial"},
+            headers={"Authorization": f"Bearer {token}"} if route == "/api/phone/command" else None,
+        )
 
     assert response.status_code == 200
     assert calls == [
@@ -694,6 +732,66 @@ def test_main_routes_browser_commands_before_provider_selection(monkeypatch, tmp
     assert response.json()["reply"].startswith("Opened Brave. Opened https://www.google.com/search?")
     if route == "/api/phone/command":
         assert response.json()["audio_base64"] == "YXVkaW8="
+
+
+def test_main_exposes_status_and_authenticated_phone_bridge(monkeypatch):
+    from fastapi.testclient import TestClient
+    import main
+
+    token = "s" * 32
+    monkeypatch.setattr(main.settings, "phone_bridge_token", token)
+    monkeypatch.setattr(main.sys_monitor, "get_telemetry", lambda: {"cpu_percent": 1})
+
+    async def online():
+        return True
+
+    monkeypatch.setattr(main.ai_eng, "is_wifi_online", online)
+    with TestClient(main.app) as client:
+        health = client.get("/health")
+        status = client.get("/api/status")
+        unauthenticated = client.get("/api/phone/status")
+        unauthorized_queue = client.get("/api/phone/next")
+        phone_status = client.get(
+            "/api/phone/status",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        phone_queue = client.get(
+            "/api/phone/next",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert health.status_code == 200
+    assert status.status_code == 200
+    assert status.json()["telemetry"] == {"cpu_percent": 1}
+    assert status.json()["wifi_online"] is True
+    assert unauthenticated.status_code == 401
+    assert unauthorized_queue.status_code == 401
+    assert phone_status.status_code == 200
+    assert phone_status.json()["status"] == "ok"
+    assert phone_queue.status_code == 200
+
+
+def test_main_mode_endpoint_accepts_hybrid_as_auto(monkeypatch):
+    from fastapi.testclient import TestClient
+    import main
+
+    with TestClient(main.app) as client:
+        response = client.post("/api/mode", json={"mode": "hybrid"})
+
+    assert response.status_code == 200
+    assert response.json() == {"ai_mode": "auto"}
+
+
+def test_phone_bridge_generates_and_persists_a_strong_token(monkeypatch, tmp_path):
+    import main
+
+    monkeypatch.setattr(main.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(main.settings, "phone_bridge_token", "")
+
+    token = main._ensure_phone_bridge_token()
+
+    assert len(token) >= 32
+    assert (tmp_path / "phone_bridge_token").read_text(encoding="utf-8") == token
 
 
 @pytest.mark.parametrize(
@@ -944,6 +1042,37 @@ async def test_multi_step_system_controls_execute_in_order(monkeypatch, tmp_path
     assert direct[0] == ["set_display_brightness", "set_volume_mute"]
     assert direct[1].success is True
     assert events == [("brightness", 70), ("mute", True)]
+
+
+@pytest.mark.asyncio
+async def test_browser_context_is_applied_at_each_chain_step(monkeypatch, tmp_path):
+    monkeypatch.setattr(computer_automation.settings, "data_dir", tmp_path)
+    events = []
+    automation = computer_automation.ComputerAutomation(SimpleNamespace())
+
+    async def open_application(target):
+        events.append(("app", target))
+        return ActionResult(success=True, message=target)
+
+    async def open_website(url, browser=None):
+        events.append(("web", url, browser))
+        return ActionResult(success=True, message=url)
+
+    monkeypatch.setattr(automation, "open_application", open_application)
+    monkeypatch.setattr(automation, "open_website", open_website)
+
+    direct = await automation.execute_command(
+        "open brave then search flask tutorial then open chrome then search playwright"
+    )
+
+    assert direct is not None
+    assert direct[1].success is True
+    assert events == [
+        ("app", "Brave"),
+        ("web", "https://www.google.com/search?q=flask+tutorial", "brave"),
+        ("app", "Chrome"),
+        ("web", "https://www.google.com/search?q=playwright", "chrome"),
+    ]
 
 
 @pytest.mark.asyncio

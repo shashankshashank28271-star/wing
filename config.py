@@ -20,7 +20,7 @@ class Settings:
     groq_model: str = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
     groq_fallback_model: str = os.getenv("GROQ_FALLBACK_MODEL", "openai/gpt-oss-20b")
     ollama_base_url: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-    ollama_model: str = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
+    ollama_model: str = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
     wake_words: list[str] = field(default_factory=lambda: [w.strip() for w in os.getenv("WAKE_WORDS", "hey wing,wing,hay wing,hey win,hey ving").split(",") if w.strip()])
     default_voice: str = os.getenv("DEFAULT_VOICE", "en-GB-RyanNeural")
     host: str = os.getenv("HOST", "0.0.0.0")

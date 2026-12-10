@@ -8,7 +8,9 @@ echo                 WING - JARVIS CO-PILOT
 echo                 Operator: Sir Shashank
 echo ========================================================
 echo.
-echo Starting WING voice assistant and embedded Phone Bridge...
+echo Starting WING Desktop HUD and authenticated Phone Bridge...
 echo.
-"%WING_HOME%\.venv\Scripts\python.exe" "%WING_HOME%\headless_wing.py"
+set "HOST=0.0.0.0"
+set "PORT=8000"
+"%WING_HOME%\.venv\Scripts\python.exe" "%WING_HOME%\main.py"
 pause

@@ -684,6 +684,13 @@ class ComputerAutomation:
                     current_browser = app_key
             if action.kind == "open_website" and action.browser:
                 current_browser = action.browser
+            elif action.kind in {"open_website", "search"}:
+                action = DirectCommandAction(
+                    kind=action.kind,
+                    value=action.value,
+                    browser=current_browser,
+                    target=action.target,
+                )
             actions.append(action)
 
         if not actions:
@@ -721,7 +728,7 @@ class ComputerAutomation:
                 }.get(engine, "https://www.google.com/search")
                 search_url = f"{base_url}?{urlencode({query_key: action.value})}"
                 tool_names.append("search_browser")
-                results.append(await self.open_website(search_url, browser=current_browser))
+                results.append(await self.open_website(search_url, browser=action.browser or current_browser))
             elif action.kind == "brightness":
                 tool_names.append("set_display_brightness")
                 results.append(await self.set_display_brightness(int(action.value)))

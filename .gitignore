@@ -5,3 +5,6 @@ __pycache__/
 data/*
 !data/contacts.json
 !data/apps.json
+WING_Android/.gradle/
+WING_Android/build/
+WING_Android/app/build/

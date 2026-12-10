@@ -215,6 +215,28 @@ class AIEngine:
                 "turn_language": turn_lang,
             }
 
+        if re.fullmatch(
+            r"\s*(?:(?:please|show|get|give me)\s+)?(?:the\s+)?"
+            r"(?:system status|computer status|system health|system report)\s*[?.!]*\s*",
+            user_message,
+            flags=re.IGNORECASE,
+        ):
+            tools_used.append("get_system_status")
+            telemetry = self.monitor.get_telemetry()
+            reply = (
+                f"CPU {telemetry['cpu_percent']} percent, RAM {telemetry['ram_percent']} percent, "
+                f"disk {telemetry['disk_percent']} percent, Sir."
+            )
+            self.active_brain = "LOCAL AUTOMATION"
+            self.history.append({"role": "assistant", "content": reply})
+            return {
+                "reply": reply,
+                "tools_used": tools_used,
+                "brain": self.active_brain,
+                "language": turn_lang,
+                "turn_language": turn_lang,
+            }
+
         execute_direct = getattr(self.automation, "execute_command", None)
         if execute_direct is not None:
             direct_command = await execute_direct(user_message)
