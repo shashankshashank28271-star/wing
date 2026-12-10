@@ -31,7 +31,11 @@ from modules.voice_engine import VoiceEngine
 from modules.web_intelligence import WebIntelligence
 
 memory_mgr = MemoryManager()
-security_mgr = SecurityManager(audit_callback=memory_mgr.add_audit_log)
+security_mgr = SecurityManager(
+    audit_callback=lambda action, risk, status, detail: memory_mgr.add_audit_log(
+        action, status, detail, risk
+    )
+)
 sys_monitor = SystemMonitor()
 web_intel = WebIntelligence()
 file_intel = FileIntelligence()
@@ -208,9 +212,10 @@ async def lifespan(app: FastAPI):
     if not settings.phone_bridge_token.strip():
         settings.phone_bridge_token = _ensure_phone_bridge_token()
     bridge_token = settings.phone_bridge_token.strip()
-    print(f"[Phone Bridge] http://{_local_wifi_ipv4()}:{settings.port}/api/phone/command")
+    print(f"[Phone Bridge] USB Server URL: http://127.0.0.1:{settings.port}")
+    print(f"[Phone Bridge] Wi-Fi Server URL: http://{_local_wifi_ipv4()}:{settings.port}")
     if len(bridge_token) >= 32:
-        print("[Phone Bridge] Authenticated phone control is ready.")
+        print("[Phone Bridge] Bearer Token: stored locally; value redacted.")
     else:
         print("[Phone Bridge] Configure PHONE_BRIDGE_TOKEN (32+ characters) to enable Android commands.")
     task = asyncio.create_task(telemetry_loop())
@@ -255,6 +260,26 @@ class PhoneResultRequest(BaseModel):
     action_id: str
     success: bool
     result: str = ""
+
+
+def _activity_log_payload() -> dict:
+    return {
+        "logs": memory_mgr.get_recent_logs(),
+        "tasks": prod_mgr.list_tasks(),
+        "memories": memory_mgr.get_all_memories(),
+    }
+
+
+async def _publish_activity_log() -> None:
+    try:
+        payload = await asyncio.to_thread(_activity_log_payload)
+        await event_bus.publish("ACTIVITY_LOG", payload)
+    except Exception as error:
+        logger.error("Could not publish activity log (%s).", type(error).__name__)
+
+
+def _schedule_activity_log() -> None:
+    asyncio.create_task(_publish_activity_log())
 
 
 @app.get("/")
@@ -335,15 +360,20 @@ async def set_language(req: LanguageRequest):
 
 @app.post("/api/chat")
 async def chat_endpoint(req: ChatRequest):
-    result = await ai_eng.chat(req.message)
-    await event_bus.publish(
-        "ACTIVITY_LOG",
-        {
-            "logs": memory_mgr.get_recent_logs(),
-            "tasks": prod_mgr.list_tasks(),
-            "memories": memory_mgr.get_all_memories(),
-        },
+    try:
+        result = await ai_eng.chat(req.message)
+    except Exception as error:
+        error_type = type(error).__name__
+        logger.error("Chat command failed (%s).", error_type)
+        memory_mgr.add_audit_log("chat_command", "ERROR", f"Processing failed ({error_type}).")
+        _schedule_activity_log()
+        raise HTTPException(status_code=500, detail="Command failed; see the activity log.") from error
+    memory_mgr.add_audit_log(
+        "chat_command",
+        "RESULT",
+        ", ".join(result.get("tools_used", [])) or "Assistant response",
     )
+    _schedule_activity_log()
     return {
         "reply": result["reply"],
         "tools_used": result["tools_used"],
@@ -431,17 +461,29 @@ async def phone_voice_command(
     authorization: str | None = Header(default=None),
 ):
     _authorize_phone_bridge(authorization)
-    result = await ai_eng.chat(req.message)
-    tts = await voice_eng.synthesize(result["reply"], result.get("turn_language", "english"))
-    phone_action = None
-    if "control_android_phone" not in result.get("tools_used", []):
-        from plugins.phone_bridge import pop_phone_action
+    try:
+        result = await ai_eng.chat(req.message)
+        phone_action = None
+        if "control_android_phone" not in result.get("tools_used", []):
+            from plugins.phone_bridge import pop_phone_action
 
-        phone_action = pop_phone_action(settings.data_dir / "phone_actions.json")
+            phone_action = pop_phone_action(settings.data_dir / "phone_actions.json")
+    except Exception as error:
+        error_type = type(error).__name__
+        logger.error("Phone command failed (%s).", error_type)
+        memory_mgr.add_audit_log("phone_command", "ERROR", f"Processing failed ({error_type}).")
+        _schedule_activity_log()
+        raise HTTPException(status_code=500, detail="Phone command failed; see the activity log.") from error
+    memory_mgr.add_audit_log(
+        "phone_command",
+        "RESULT",
+        ", ".join(result.get("tools_used", [])) or "Assistant response",
+    )
+    _schedule_activity_log()
     return {
         "reply": result["reply"],
         "language": result.get("turn_language", "english"),
-        "audio_base64": tts.data.get("audio_base64") if tts.success else None,
+        "audio_base64": None,
         "phone_action": phone_action,
     }
 

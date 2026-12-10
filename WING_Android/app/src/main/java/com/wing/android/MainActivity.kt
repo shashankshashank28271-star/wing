@@ -269,7 +269,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         }
         serverInput = EditText(this).apply {
             hint = "Server URL  (e.g. http://192.168.1.20:8000)"
-            setText(preferences.getString(KEY_SERVER, ""))
+            setText(preferences.getString(KEY_SERVER, USB_SERVER))
             setHintTextColor(muted)
             setTextColor(white)
             textSize = 13f

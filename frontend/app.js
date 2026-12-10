@@ -14,8 +14,16 @@ const state = {
   silenceStart: null,
   utteranceStart: null,
   currentAudio: null,
+  currentUtterance: null,
   audioLevel: 0,
   pendingChallengeId: null,
+  recognition: null,
+  recognitionActive: false,
+  recognitionFinal: "",
+  recognitionInterim: "",
+  finalizeTimer: null,
+  voicePaused: false,
+  commandQueue: [],
 };
 
 const el = (id) => document.getElementById(id);
@@ -96,35 +104,82 @@ function stopSpeaking() {
     state.currentAudio.pause();
     state.currentAudio = null;
   }
+  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+  state.currentUtterance = null;
   state.speaking = false;
+  if (state.listening && !state.processing) resumeVoiceCapture();
 }
 
 async function speakMaleNeural(text, overrideLang = null) {
   stopSpeaking();
   if (!text) return;
   const lang = overrideLang || (el("lang-select") ? el("lang-select").value : "english");
+  let audioStarted = false;
   try {
     const res = await fetch("/api/tts", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text, language: lang }),
     });
+    if (!res.ok) throw new Error(`TTS request failed (HTTP ${res.status}).`);
     const tts = await res.json();
     if (tts.success && tts.data?.audio_base64) {
       const audio = new Audio(`data:${tts.data.mime_type};base64,${tts.data.audio_base64}`);
       state.currentAudio = audio;
       state.speaking = true;
-      audio.onended = () => { state.speaking = false; };
+      pauseVoiceCapture();
+      const finish = () => {
+        state.currentAudio = null;
+        state.speaking = false;
+        resumeVoiceCapture();
+      };
+      audio.onended = finish;
+      audio.onerror = finish;
       await audio.play();
+      audioStarted = true;
     }
-  } catch (_) {
+  } catch (error) {
+    el("live-transcript").textContent = `Neural voice unavailable: ${error.message}`;
+    state.currentAudio?.pause();
+    state.currentAudio = null;
     state.speaking = false;
   }
+  if (!audioStarted) {
+    speakWithSystemVoice(text, lang);
+  }
+}
+
+function speakWithSystemVoice(text, lang) {
+  if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") {
+    state.speaking = false;
+    resumeVoiceCapture();
+    return;
+  }
+  const utterance = new SpeechSynthesisUtterance(text);
+  const language = lang === "hinglish" || lang === "kanglish" ? "en-IN" : "en-GB";
+  utterance.lang = language;
+  utterance.rate = 1.1;
+  const voices = window.speechSynthesis.getVoices();
+  utterance.voice =
+    voices.find((voice) => /male|ryan|guy/i.test(voice.name) && voice.lang.startsWith(language.slice(0, 2))) ||
+    voices.find((voice) => voice.lang === language) ||
+    null;
+  state.currentUtterance = utterance;
+  state.speaking = true;
+  pauseVoiceCapture();
+  const finish = () => {
+    state.currentUtterance = null;
+    state.speaking = false;
+    resumeVoiceCapture();
+  };
+  utterance.onend = finish;
+  utterance.onerror = finish;
+  window.speechSynthesis.speak(utterance);
 }
 
 function handleRecognizedText(rawText, forceSend = false) {
   const clean = (rawText || "").trim();
-  if (!clean) return;
+  if (!clean) return false;
   el("live-transcript").textContent = `HEARD: "${clean}"`;
 
   const lower = clean.toLowerCase();
@@ -132,9 +187,12 @@ function handleRecognizedText(rawText, forceSend = false) {
   if (wakeHit) {
     const stripped = clean.replace(new RegExp(wakeHit, "i"), "").replace(/^[,.\s]+/, "").trim();
     sendCommand(stripped || "At your service, Sir.");
+    return true;
   } else if (forceSend || el("continuous-toggle").checked) {
     sendCommand(clean);
+    return true;
   }
+  return false;
 }
 
 async function sendAudioBlobToWhisper(blob, forceSend = false) {
@@ -147,10 +205,14 @@ async function sendAudioBlobToWhisper(blob, forceSend = false) {
     if (data.success && data.data?.text) {
       handleRecognizedText(data.data.text, forceSend);
     } else {
-      el("live-transcript").textContent = data.message || "No clear speech detected. Hold Spacebar and speak clearly.";
+      const message = data.message || "No clear speech detected. Hold Spacebar and speak clearly.";
+      el("live-transcript").textContent = message;
+      appendMessage("ai", message);
     }
-  } catch (_) {
-    el("live-transcript").textContent = "Transcription fault.";
+  } catch (error) {
+    const message = `Transcription failed: ${error.message}`;
+    el("live-transcript").textContent = message;
+    appendMessage("ai", message);
   }
 }
 
@@ -165,6 +227,7 @@ async function startPushToTalk() {
   if (state.pttActive || state.processing) return;
   stopSpeaking();
   state.pttActive = true;
+  pauseVoiceCapture();
   pttPeakRms = 0;
   el("ptt-btn").textContent = "RECORDING... RELEASE WHEN DONE";
   el("ptt-btn").classList.add("listening");
@@ -204,7 +267,8 @@ async function startPushToTalk() {
       pttStream?.getTracks().forEach((t) => t.stop());
       pttStream = null;
       if (pttPeakRms < 0.004) {
-        el("live-transcript").textContent = "Mic volume too low Ã¢â‚¬â€ check your Windows microphone input or speak closer.";
+        el("live-transcript").textContent = "Mic volume too low - check your Windows microphone input or speak closer.";
+        if (state.listening) resumeVoiceCapture();
         return;
       }
       if (pttChunks.length > 0) {
@@ -218,6 +282,7 @@ async function startPushToTalk() {
     el("ptt-btn").textContent = "HOLD TO SPEAK";
     el("ptt-btn").classList.remove("listening");
     el("live-transcript").textContent = `Mic error: ${err.message}`;
+    if (state.listening) resumeVoiceCapture();
   }
 }
 
@@ -256,7 +321,14 @@ window.addEventListener("keyup", (e) => {
 
 // --- HANDS-FREE AUTO MIC ---
 function startUtteranceCycle() {
-  if (!state.listening || !state.mediaStream) return;
+  if (
+    !state.listening ||
+    !state.mediaStream ||
+    state.voicePaused ||
+    state.processing ||
+    state.speaking ||
+    state.recognition
+  ) return;
   const chunks = [];
   state.hasSpoken = false;
   state.silenceStart = null;
@@ -274,12 +346,113 @@ function startUtteranceCycle() {
       const blob = new Blob(chunks, { type: mimeType });
       await sendAudioBlobToWhisper(blob, false);
     }
-    if (state.listening) startUtteranceCycle();
+    if (state.listening && !state.processing && !state.speaking) {
+      resumeVoiceCapture();
+    }
+    if (state.listening && !state.voicePaused && !state.processing && !state.speaking) {
+      startUtteranceCycle();
+    }
   };
   recorder.start(100);
 }
 
+function scheduleRecognitionFinalization() {
+  clearTimeout(state.finalizeTimer);
+  state.finalizeTimer = setTimeout(finishRecognitionUtterance, 900);
+}
+
+function finishRecognitionUtterance() {
+  state.finalizeTimer = null;
+  const text = `${state.recognitionFinal} ${state.recognitionInterim}`.trim();
+  state.recognitionFinal = "";
+  state.recognitionInterim = "";
+  if (!text) {
+    resumeVoiceCapture();
+    return;
+  }
+  pauseVoiceCapture();
+  if (!handleRecognizedText(text)) {
+    state.voicePaused = false;
+    setTimeout(startSpeechRecognition, 120);
+  }
+}
+
+function startSpeechRecognition() {
+  const recognition = state.recognition;
+  if (
+    !recognition ||
+    state.recognitionActive ||
+    !state.listening ||
+    state.voicePaused ||
+    state.processing ||
+    state.speaking
+  ) return;
+  state.recognitionFinal = "";
+  state.recognitionInterim = "";
+  try {
+    recognition.start();
+  } catch (error) {
+    if (error.name !== "InvalidStateError") {
+      el("live-transcript").textContent = `Speech recognition error: ${error.message}`;
+      appendMessage("ai", `Speech recognition error: ${error.message}`);
+    }
+  }
+}
+
+function createSpeechRecognition() {
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!Recognition) return false;
+
+  const recognition = new Recognition();
+  recognition.continuous = true;
+  recognition.interimResults = true;
+  recognition.maxAlternatives = 1;
+  const language = el("lang-select")?.value || "auto";
+  recognition.lang = language === "english" ? "en-GB" : "en-IN";
+  recognition.onstart = () => { state.recognitionActive = true; };
+  recognition.onresult = (event) => {
+    let interim = "";
+    for (let index = event.resultIndex; index < event.results.length; index++) {
+      const result = event.results[index];
+      const transcript = result[0]?.transcript || "";
+      if (result.isFinal) state.recognitionFinal += `${transcript} `;
+      else interim += `${transcript} `;
+    }
+    state.recognitionInterim = interim;
+    const text = `${state.recognitionFinal} ${state.recognitionInterim}`.trim();
+    if (text) {
+      state.audioLevel = Math.max(state.audioLevel, 0.6);
+      el("live-transcript").textContent = `HEARD: "${text}"`;
+      scheduleRecognitionFinalization();
+    }
+  };
+  recognition.onerror = (event) => {
+    if (event.error === "no-speech" || event.error === "aborted") return;
+    const message = `Speech recognition error: ${event.error}`;
+    el("live-transcript").textContent = message;
+    appendMessage("ai", message);
+    if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+      state.listening = false;
+      deactivateAutoVoice();
+      el("mic-toggle").textContent = "AUTO MIC: OFF";
+      el("mic-status").innerHTML = 'MIC: <strong class="muted">STANDBY</strong>';
+    }
+  };
+  recognition.onend = () => {
+    state.recognitionActive = false;
+    if (state.recognitionFinal || state.recognitionInterim) {
+      scheduleRecognitionFinalization();
+    } else if (state.listening && !state.voicePaused && !state.processing && !state.speaking) {
+      setTimeout(startSpeechRecognition, 150);
+    }
+  };
+  state.recognition = recognition;
+  startSpeechRecognition();
+  return true;
+}
+
 async function activateAutoVoice() {
+  state.voicePaused = false;
   state.mediaStream = await navigator.mediaDevices.getUserMedia({
     audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: true, channelCount: 1 },
   });
@@ -289,9 +462,11 @@ async function activateAutoVoice() {
   state.analyser.fftSize = 256;
   src.connect(state.analyser);
 
+  if (createSpeechRecognition()) return;
+
   const timeData = new Uint8Array(state.analyser.fftSize);
   state.vadTimer = setInterval(() => {
-    if (!state.listening || !state.analyser || state.pttActive) return;
+    if (!state.listening || !state.analyser || state.pttActive || state.voicePaused) return;
     state.analyser.getByteTimeDomainData(timeData);
     let sum = 0;
     for (let i = 0; i < timeData.length; i++) {
@@ -299,18 +474,17 @@ async function activateAutoVoice() {
       sum += v * v;
     }
     const rms = Math.sqrt(sum / timeData.length);
-    if (rms > 0.04 && state.speaking) stopSpeaking();
     if (state.processing) return;
 
     if (rms > 0.012) {
       if (!state.hasSpoken) {
         state.hasSpoken = true;
-        el("live-transcript").textContent = "VOICE DETECTED Ã¢â‚¬â€ LISTENING...";
+        el("live-transcript").textContent = "VOICE DETECTED - LISTENING...";
       }
       state.silenceStart = null;
     } else if (state.hasSpoken) {
       if (!state.silenceStart) state.silenceStart = Date.now();
-      else if (Date.now() - state.silenceStart > 1600) {
+      else if (Date.now() - state.silenceStart > 900) {
         if (state.recorder && state.recorder.state === "recording") state.recorder.stop();
       }
     } else if (Date.now() - state.utteranceStart > 5500) {
@@ -322,14 +496,45 @@ async function activateAutoVoice() {
 }
 
 function deactivateAutoVoice() {
+  state.voicePaused = true;
   clearInterval(state.vadTimer);
   state.vadTimer = null;
+  clearTimeout(state.finalizeTimer);
+  state.finalizeTimer = null;
+  if (state.recognition && state.recognitionActive) state.recognition.stop();
+  state.recognition = null;
+  state.recognitionActive = false;
+  state.recognitionFinal = "";
+  state.recognitionInterim = "";
   if (state.recorder && state.recorder.state === "recording") {
     state.hasSpoken = false;
     state.recorder.stop();
   }
   state.mediaStream?.getTracks().forEach((t) => t.stop());
   state.mediaStream = null;
+}
+
+function pauseVoiceCapture() {
+  state.voicePaused = true;
+  clearTimeout(state.finalizeTimer);
+  state.finalizeTimer = null;
+  state.recognitionFinal = "";
+  state.recognitionInterim = "";
+  if (state.recognition && state.recognitionActive) state.recognition.stop();
+  if (state.recorder && state.recorder.state === "recording") {
+    state.hasSpoken = false;
+    state.recorder.stop();
+  }
+}
+
+function resumeVoiceCapture() {
+  if (!state.listening || state.processing || state.speaking) return;
+  state.voicePaused = false;
+  if (state.recognition) {
+    setTimeout(startSpeechRecognition, 120);
+  } else {
+    startUtteranceCycle();
+  }
 }
 
 el("mic-toggle").addEventListener("click", async () => {
@@ -355,6 +560,7 @@ async function setAutoVoiceEnabled(enabled) {
     el("live-transcript").textContent = "Auto mic active (or hold Spacebar for 100% precision)...";
   } catch (err) {
     state.listening = false;
+    deactivateAutoVoice();
     btn.textContent = "AUTO MIC: OFF";
     status.innerHTML = 'MIC: <strong class="muted">STANDBY</strong>';
     el("live-transcript").textContent = `Mic error: ${err.message}`;
@@ -392,9 +598,20 @@ function appendMessage(role, text, tools = [], brain = "") {
 }
 
 async function sendCommand(text) {
-  if (!text.trim() || state.processing) return;
-  appendMessage("user", text);
+  const command = (text || "").trim();
+  if (!command) return;
+  appendMessage("user", command);
+  if (state.processing) {
+    state.commandQueue.push(command);
+    appendMessage("ai", "Command queued; WING will process it next.");
+    return;
+  }
+  processCommand(command);
+}
+
+async function processCommand(text) {
   state.processing = true;
+  pauseVoiceCapture();
   el("ai-status").innerHTML = 'BRAIN: <strong class="cyan">COMPUTING...</strong>';
 
   try {
@@ -404,15 +621,29 @@ async function sendCommand(text) {
       body: JSON.stringify({ message: text }),
     });
     const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.detail || `Command failed (HTTP ${res.status}).`);
+    }
+    if (typeof data.reply !== "string" || !data.reply.trim()) {
+      throw new Error("WING returned an empty command response.");
+    }
     el("ai-status").innerHTML = `BRAIN: <strong class="cyan">${data.brain || "ONLINE"}</strong>`;
     if (data.language && el("lang-select")) el("lang-select").value = data.language;
     appendMessage("ai", data.reply, data.tools_used || [], data.brain || "");
     speakMaleNeural(data.reply, data.turn_language || data.language);
   } catch (err) {
-    appendMessage("ai", `Communication fault: ${err.message}`);
+    const message = `Command failed: ${err.message}`;
+    appendMessage("ai", message);
+    el("live-transcript").textContent = message;
     el("ai-status").innerHTML = 'BRAIN: <strong class="cyan">STANDBY</strong>';
   } finally {
     state.processing = false;
+    if (state.commandQueue.length) {
+      const next = state.commandQueue.shift();
+      setTimeout(() => processCommand(next), 0);
+    } else if (state.listening && !state.speaking) {
+      resumeVoiceCapture();
+    }
   }
 }
 
@@ -448,8 +679,8 @@ function updateTelemetry(t) {
   el("disk-val").textContent = `${t.disk_percent}%`;
   el("disk-bar").style.width = `${t.disk_percent}%`;
   el("batt-val").textContent = t.battery.percent !== null ? `${t.battery.percent}%` : "AC";
-  el("temp-val").textContent = t.temperature_c !== null ? `${t.temperature_c}Ã‚Â°C` : "N/A";
-  el("net-status").innerHTML = `NET: <strong class="cyan">Ã¢â€ â€œ${t.net_down_kbps} Ã¢â€ â€˜${t.net_up_kbps} KB/s</strong>`;
+  el("temp-val").textContent = t.temperature_c !== null ? `${t.temperature_c} C` : "N/A";
+  el("net-status").innerHTML = `NET: <strong class="cyan">DOWN ${t.net_down_kbps} UP ${t.net_up_kbps} KB/s</strong>`;
   el("uptime-status").innerHTML = `UPTIME: <strong>${t.uptime}</strong>`;
   el("proc-list").innerHTML = (t.top_processes || []).map((p) => `<li><span>${p.name}</span><span>${p.cpu}% CPU</span></li>`).join("");
 }

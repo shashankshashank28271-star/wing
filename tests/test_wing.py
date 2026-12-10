@@ -609,13 +609,14 @@ def test_health_and_phone_command_endpoints(monkeypatch, tmp_path):
 
     async def fake_chat(message):
         calls.append(message)
-        return {"reply": "Ready, Sir.", "turn_language": "english"}
-
-    async def fake_synthesize(text, language):
-        return SimpleNamespace(success=True, data={"audio_base64": "YXVkaW8="})
+        return {
+            "reply": "Ready, Sir.",
+            "turn_language": "english",
+            "tools_used": [],
+            "brain": "OFFLINE",
+        }
 
     monkeypatch.setattr(main.ai_eng, "chat", fake_chat)
-    monkeypatch.setattr(main.voice_eng, "synthesize", fake_synthesize)
     monkeypatch.setattr(main.settings, "data_dir", tmp_path)
     token = "p" * 32
     monkeypatch.setattr(main.settings, "phone_bridge_token", token)
@@ -636,10 +637,35 @@ def test_health_and_phone_command_endpoints(monkeypatch, tmp_path):
     assert phone.json() == {
         "reply": "Ready, Sir.",
         "language": "english",
-        "audio_base64": "YXVkaW8=",
+        "audio_base64": None,
         "phone_action": action,
     }
     assert calls == ["Open YouTube"]
+
+
+@pytest.mark.parametrize("route", ["/api/chat", "/api/phone/command"])
+def test_command_failures_return_visible_error_and_audit_entry(monkeypatch, route):
+    from fastapi.testclient import TestClient
+    import main
+
+    token = "e" * 32
+
+    async def fail_chat(_message):
+        raise RuntimeError("private internal error")
+
+    monkeypatch.setattr(main.ai_eng, "chat", fail_chat)
+    monkeypatch.setattr(main.settings, "phone_bridge_token", token)
+    headers = {"Authorization": f"Bearer {token}"} if route == "/api/phone/command" else None
+    with TestClient(main.app) as client:
+        response = client.post(route, json={"message": "test command"}, headers=headers)
+
+    assert response.status_code == 500
+    assert "see the activity log" in response.json()["detail"]
+    assert any(
+        entry["action"] == ("phone_command" if route == "/api/phone/command" else "chat_command")
+        and entry["status"] == "ERROR"
+        for entry in main.memory_mgr.get_recent_logs()
+    )
 
 
 @pytest.mark.parametrize("route", ["/api/chat", "/api/phone/command"])
@@ -682,7 +708,7 @@ def test_main_whatsapp_routes_bypass_llm(monkeypatch, route):
     assert sent == [("yashas", "come minecraft")]
     assert response.json()["reply"] == "Sent WhatsApp message to yashas: come minecraft, Sir."
     if route == "/api/phone/command":
-        assert response.json()["audio_base64"] == "YXVkaW8="
+        assert response.json()["audio_base64"] is None
 
 
 @pytest.mark.parametrize("route", ["/api/chat", "/api/phone/command"])
@@ -731,7 +757,7 @@ def test_main_routes_browser_commands_before_provider_selection(monkeypatch, tmp
     ]
     assert response.json()["reply"].startswith("Opened Brave. Opened https://www.google.com/search?")
     if route == "/api/phone/command":
-        assert response.json()["audio_base64"] == "YXVkaW8="
+        assert response.json()["audio_base64"] is None
 
 
 def test_main_exposes_status_and_authenticated_phone_bridge(monkeypatch):

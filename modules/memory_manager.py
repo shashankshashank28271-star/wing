@@ -77,9 +77,19 @@ class MemoryManager:
                 pass
         return deleted
 
-    def add_audit_log(self, action: str, status: str, detail: str) -> None:
+    def add_audit_log(self, action: str, status: str, detail: str, risk_level: str = "LOW") -> None:
         ts = datetime.now().strftime("%H:%M:%S")
-        self.conn.execute("INSERT INTO audit_logs (timestamp, action, status, detail) VALUES (?, ?, ?, ?)", (ts, action, status, detail))
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(audit_logs)")}
+        if "risk_level" in columns:
+            self.conn.execute(
+                "INSERT INTO audit_logs (timestamp, action, risk_level, status, detail) VALUES (?, ?, ?, ?, ?)",
+                (ts, action, risk_level, status, detail),
+            )
+        else:
+            self.conn.execute(
+                "INSERT INTO audit_logs (timestamp, action, status, detail) VALUES (?, ?, ?, ?)",
+                (ts, action, status, detail),
+            )
         self.conn.commit()
 
     def get_recent_logs(self, limit: int = 25) -> list[dict[str, Any]]:

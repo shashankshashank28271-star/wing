@@ -99,7 +99,7 @@ class VoiceEngine:
 
         for _ in range(2):
             try:
-                communicate = edge_tts.Communicate(clean_text[:1800], selected_voice, rate="+4%")
+                communicate = edge_tts.Communicate(clean_text[:1800], selected_voice, rate="+10%")
                 audio_chunks = bytearray()
                 async for chunk in communicate.stream():
                     if chunk["type"] == "audio":
