@@ -30,3 +30,9 @@ launcher icons are generated from the repository's `wing.ico`.
 Open `WING_Android` in Android Studio and build the `app` debug variant, or run
 `gradlew.bat assembleDebug` with JDK 17+ and Android SDK platform 35 installed. The
 debug APK is produced at `app/build/outputs/apk/debug/app-debug.apk`.
+
+## Launcher artwork
+
+From the repository root, run
+`.\.venv\Scripts\python.exe .\generate_wing_icon.py` to regenerate the Windows
+`wing.ico` and all Android launcher-icon densities from the same WING artwork.
