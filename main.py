@@ -1,6 +1,11 @@
 import asyncio
+import hashlib
+import logging
+import os
 import secrets
+import shutil
 import socket
+import subprocess
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
@@ -29,6 +34,8 @@ prod_mgr = ProductivityManager(memory_mgr)
 comp_auto = ComputerAutomation(security_mgr)
 voice_eng = VoiceEngine()
 ai_eng = AIEngine(memory_mgr, sys_monitor, web_intel, file_intel, prod_mgr, comp_auto)
+logger = logging.getLogger(__name__)
+_SERVER_INSTANCE_ID = secrets.token_hex(8)
 
 
 async def telemetry_loop() -> None:
@@ -73,6 +80,98 @@ def _ensure_phone_bridge_token() -> str:
     return token
 
 
+def _live_source_version() -> str:
+    sources = [BASE_DIR / "main.py"]
+    for folder in (BASE_DIR / "modules", BASE_DIR / "frontend"):
+        if folder.is_dir():
+            sources.extend(
+                path for path in folder.rglob("*")
+                if path.is_file() and path.suffix.lower() in {".py", ".html", ".js", ".css"}
+            )
+
+    digest = hashlib.sha256()
+    for path in sorted(sources):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(BASE_DIR).as_posix()
+        digest.update(relative.encode("utf-8"))
+        digest.update(path.read_bytes())
+    digest.update(_SERVER_INSTANCE_ID.encode("ascii"))
+    return digest.hexdigest()[:16]
+
+
+def _adb_executable() -> str | None:
+    located = shutil.which("adb")
+    if located:
+        return located
+
+    sdk_roots = [
+        os.environ.get("ANDROID_HOME"),
+        os.environ.get("ANDROID_SDK_ROOT"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Android", "Sdk"),
+    ]
+    for root in sdk_roots:
+        if root:
+            executable = os.path.join(root, "platform-tools", "adb.exe")
+            if os.path.isfile(executable):
+                return executable
+    return None
+
+
+def _connected_adb_devices() -> list[str]:
+    adb = _adb_executable()
+    if not adb:
+        return []
+    result = subprocess.run(
+        [adb, "devices"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    if result.returncode:
+        logger.warning("ADB device discovery failed: %s", result.stderr.strip())
+        return []
+    return [
+        fields[0]
+        for line in result.stdout.splitlines()[1:]
+        if len(fields := line.split()) >= 2 and fields[1] == "device"
+    ]
+
+
+def _reverse_adb_port(serial: str) -> bool:
+    adb = _adb_executable()
+    if not adb:
+        return False
+    try:
+        result = subprocess.run(
+            [adb, "-s", serial, "reverse", "tcp:8000", "tcp:8000"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        logger.warning("Could not establish ADB reverse for %s: %s", serial, error)
+        return False
+    if result.returncode:
+        logger.warning("ADB reverse failed for %s: %s", serial, result.stderr.strip())
+        return False
+    logger.debug("ADB reverse tunnel active for USB device %s on port 8000.", serial)
+    return True
+
+
+async def _adb_reverse_loop() -> None:
+    while True:
+        try:
+            devices = await asyncio.to_thread(_connected_adb_devices)
+            for serial in devices:
+                await asyncio.to_thread(_reverse_adb_port, serial)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            logger.warning("ADB USB bridge check failed: %s", error)
+        await asyncio.sleep(5)
+
+
 def _authorize_phone_bridge(authorization: str | None) -> None:
     expected = settings.phone_bridge_token.strip()
     if len(expected) < 32:
@@ -101,12 +200,24 @@ async def lifespan(app: FastAPI):
     else:
         print("[Phone Bridge] Configure PHONE_BRIDGE_TOKEN (32+ characters) to enable Android commands.")
     task = asyncio.create_task(telemetry_loop())
-    yield
-    task.cancel()
+    adb_task = asyncio.create_task(_adb_reverse_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        adb_task.cancel()
 
 
 app = FastAPI(title="WING Core", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "frontend")), name="static")
+
+
+@app.middleware("http")
+async def disable_live_hud_caching(request, call_next):
+    response = await call_next(request)
+    if request.url.path in {"/", "/phone"} or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    return response
 
 
 class ChatRequest(BaseModel):
@@ -134,6 +245,11 @@ async def serve_hud():
 @app.get("/health")
 async def health_check():
     return {"status": "ok"}
+
+
+@app.get("/api/version")
+async def live_source_version():
+    return {"version": _live_source_version()}
 
 
 @app.get("/api/status")
@@ -313,4 +429,17 @@ async def websocket_hub(ws: WebSocket):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host=settings.host, port=settings.port, reload=False)
+    uvicorn.run(
+        "main:app",
+        host=settings.host,
+        port=settings.port,
+        reload=True,
+        reload_dirs=[str(BASE_DIR)],
+        reload_includes=["*.py", "*.html", "*.js", "*.css"],
+        reload_excludes=[
+            "**/.venv/**",
+            "**/data/**",
+            "**/WING_Android/**",
+            "**/__pycache__/**",
+        ],
+    )

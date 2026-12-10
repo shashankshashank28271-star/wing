@@ -771,6 +771,54 @@ def test_main_exposes_status_and_authenticated_phone_bridge(monkeypatch):
     assert phone_queue.status_code == 200
 
 
+def test_main_live_version_tracks_source_edits_and_disables_hud_cache(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    import main
+
+    frontend = tmp_path / "frontend"
+    modules = tmp_path / "modules"
+    frontend.mkdir()
+    modules.mkdir()
+    (tmp_path / "main.py").write_text("version = 1", encoding="utf-8")
+    (frontend / "index.html").write_text("<h1>one</h1>", encoding="utf-8")
+    (modules / "automation.py").write_text("version = 1", encoding="utf-8")
+    monkeypatch.setattr(main, "BASE_DIR", tmp_path)
+
+    with TestClient(main.app) as client:
+        first_version = client.get("/api/version").json()["version"]
+        hud = client.get("/")
+        (frontend / "index.html").write_text("<h1>two</h1>", encoding="utf-8")
+        second_version = client.get("/api/version").json()["version"]
+
+    assert first_version != second_version
+    assert hud.headers["cache-control"] == "no-store, no-cache, must-revalidate"
+
+
+def test_main_finds_connected_adb_devices_and_sets_reverse_port(monkeypatch):
+    import main
+
+    commands = []
+    monkeypatch.setattr(main, "_adb_executable", lambda: "adb.exe")
+
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        if command[-1] == "devices":
+            return SimpleNamespace(
+                returncode=0,
+                stdout="List of devices attached\nusb-serial\tdevice\nusb-offline\toffline\n",
+                stderr="",
+            )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(main.subprocess, "run", fake_run)
+
+    assert main._connected_adb_devices() == ["usb-serial"]
+    assert main._reverse_adb_port("usb-serial") is True
+    assert commands[-1] == [
+        "adb.exe", "-s", "usb-serial", "reverse", "tcp:8000", "tcp:8000"
+    ]
+
+
 def test_main_mode_endpoint_accepts_hybrid_as_auto(monkeypatch):
     from fastapi.testclient import TestClient
     import main

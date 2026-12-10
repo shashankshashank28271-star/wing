@@ -26,10 +26,13 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import org.json.JSONObject
+import org.json.JSONArray
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import javax.crypto.Cipher
@@ -213,6 +216,14 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         composer.addView(sendButton, LinearLayout.LayoutParams(dp(68), dp(48)))
         root.addView(composer, LinearLayout.LayoutParams(-1, dp(54)))
 
+        root.addView(hudButton("OPEN LIVE LAPTOP HUD  ↻", cyan).apply {
+            setOnClickListener {
+                startActivity(Intent(this@MainActivity, LiveHudActivity::class.java))
+            }
+        }, LinearLayout.LayoutParams(-1, dp(40)).apply {
+            setMargins(0, dp(4), 0, dp(2))
+        })
+
         val settingsToggle = TextView(this).apply {
             text = "▸  SERVER & TOKEN PREFERENCES"
             textSize = 11f
@@ -339,25 +350,18 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     private fun dispatchCommand(command: String) {
         addMessage("YOU", command, white)
-        when (mode) {
-            Mode.OFFLINE -> sendToServer(command, allowFallback = true)
-            Mode.ONLINE -> sendToServer(command, allowFallback = false)
-            Mode.HYBRID -> sendToServer(command, allowFallback = true)
-        }
+        sendToServer(command)
     }
 
     private fun syncModeToServer(selectedMode: Mode) {
-        val server = normalizeServer(serverInput.text.toString().ifBlank {
-            preferences.getString(KEY_SERVER, "") ?: ""
-        })
-        if (server.isBlank()) return
         worker.execute {
             var connection: HttpURLConnection? = null
             try {
+                val server = findReachableServer() ?: return@execute
                 connection = (URL("$server/api/mode").openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
-                    connectTimeout = 5_000
-                    readTimeout = 5_000
+                    connectTimeout = 3_000
+                    readTimeout = 3_000
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 }
@@ -379,40 +383,28 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun sendToServer(command: String, allowFallback: Boolean) {
-        val server = normalizeServer(serverInput.text.toString().ifBlank {
-            preferences.getString(KEY_SERVER, "") ?: ""
-        })
+    private fun sendToServer(command: String) {
         val token = decryptToken()
-        if (server.isBlank() || token.isBlank()) {
-            if (allowFallback) handleLocally(command)
-            else showReply("Configure the server URL and bearer token in preferences first.", false)
+        if (token.isBlank()) {
+            updateStatus("OFFLINE QUEUED", false)
+            handleLocally(command)
             return
         }
-        updateStatus("CONTACTING WING", true)
+        updateStatus("PROBING USB / LAN", false)
         worker.execute {
-            var connection: HttpURLConnection? = null
+            var postAttempted = false
             try {
-                val url = URL("$server/api/phone/command")
-                connection = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 12_000
-                    readTimeout = 120_000
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                    setRequestProperty("Accept", "application/json")
-                    setRequestProperty("Authorization", "Bearer $token")
+                val server = findReachableServer()
+                if (server == null) {
+                    runOnUiThread {
+                        updateStatus("OFFLINE QUEUED", false)
+                        handleLocally(command)
+                    }
+                    return@execute
                 }
-                val payload = JSONObject().put("message", command).toString()
-                    .toByteArray(StandardCharsets.UTF_8)
-                connection.outputStream.use { it.write(payload) }
-                val responseCode = connection.responseCode
-                val bodyStream = if (responseCode in 200..299) connection.inputStream else connection.errorStream
-                val body = bodyStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
-                if (responseCode !in 200..299) {
-                    throw IllegalStateException("WING returned HTTP $responseCode")
-                }
-                val response = JSONObject(body)
+                flushQueuedCommands(server, token)
+                postAttempted = true
+                val response = postCommand(server, token, command)
                 val reply = response.optString("reply").ifBlank { "WING received the command." }
                 val language = response.optString("language", "en")
                 runOnUiThread {
@@ -422,18 +414,94 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             } catch (error: Exception) {
                 val reason = error.message ?: "Connection failed"
                 runOnUiThread {
-                    updateStatus("LINK ERROR", false)
-                    if (allowFallback) {
-                        addMessage("LINK", "$reason — trying local action.", muted)
-                        handleLocally(command)
+                    if (postAttempted) {
+                        updateStatus("DELIVERY UNCERTAIN", false)
+                        showReply("WING connection dropped while processing this command. It was not queued again to prevent duplicate execution.", false)
                     } else {
-                        showReply("Could not reach WING: $reason", false)
+                        updateStatus("OFFLINE QUEUED", false)
+                        addMessage("LINK", "$reason — command saved for reconnection.", muted)
+                        handleLocally(command)
                     }
                 }
+            }
+        }
+    }
+
+    private fun serverCandidates(): List<String> {
+        val saved = normalizeServer(preferences.getString(KEY_SERVER, "") ?: "")
+        return listOf("http://127.0.0.1:8000", saved)
+            .filter { it.isNotBlank() }
+            .distinct()
+    }
+
+    private fun findReachableServer(): String? {
+        for (server in serverCandidates()) {
+            var connection: HttpURLConnection? = null
+            try {
+                connection = (URL("$server/health").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 1_500
+                    readTimeout = 1_500
+                }
+                if (connection.responseCode in 200..299) return server
+            } catch (_: Exception) {
+                // Try the next configured transport before using the offline queue.
             } finally {
                 connection?.disconnect()
             }
         }
+        return null
+    }
+
+    private fun postCommand(server: String, token: String, command: String): JSONObject {
+        val connection = (URL("$server/api/phone/command").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 5_000
+            readTimeout = 120_000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("Accept", "application/json")
+            setRequestProperty("Authorization", "Bearer $token")
+        }
+        try {
+            val payload = JSONObject().put("message", command).toString()
+                .toByteArray(StandardCharsets.UTF_8)
+            connection.outputStream.use { it.write(payload) }
+            val responseCode = connection.responseCode
+            val bodyStream = if (responseCode in 200..299) connection.inputStream else connection.errorStream
+            val body = bodyStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+            if (responseCode !in 200..299) {
+                throw IllegalStateException("WING returned HTTP $responseCode")
+            }
+            return JSONObject(body)
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun flushQueuedCommands(server: String, token: String) {
+        val queue = try {
+            JSONArray(preferences.getString(KEY_OFFLINE_QUEUE, "[]") ?: "[]")
+        } catch (_: Exception) {
+            JSONArray()
+        }
+        if (queue.length() == 0) return
+        val remaining = JSONArray()
+        for (index in 0 until queue.length()) {
+            val command = queue.optString(index)
+            if (command.isBlank()) continue
+            try {
+                val response = postCommand(server, token, command)
+                val reply = response.optString("reply").ifBlank { "Command completed." }
+                runOnUiThread { showReply("Queued: $reply", true, response.optString("language", "en")) }
+            } catch (_: Exception) {
+                for (pending in index until queue.length()) {
+                    remaining.put(queue.optString(pending))
+                }
+                break
+            }
+        }
+        preferences.edit().putString(KEY_OFFLINE_QUEUE, remaining.toString()).apply()
     }
 
     private fun normalizeServer(raw: String): String {
@@ -445,19 +513,46 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         return value
     }
 
-    private fun handleLocally(command: String) {
+    private fun handleLocally(command: String, queueUnsupported: Boolean = true) {
         val normalized = command.lowercase(Locale.ROOT)
         when {
-            "whatsapp" in normalized -> launchPackage("com.whatsapp", "WhatsApp")
-            "brave" in normalized -> launchPackage("com.brave.browser", "Brave")
-            "youtube" in normalized -> launchPackage("com.google.android.youtube", "YouTube")
-            "system" in normalized && ("status" in normalized || normalized == "system") ->
+            normalized.startsWith("open whatsapp") || normalized.startsWith("launch whatsapp") ->
+                launchPackage("com.whatsapp", "WhatsApp")
+            normalized.startsWith("open brave") || normalized.startsWith("launch brave") ->
+                launchPackage("com.brave.browser", "Brave")
+            normalized.startsWith("open youtube") || normalized.startsWith("launch youtube") ->
+                launchPackage("com.google.android.youtube", "YouTube")
+            normalized.contains("system status") || normalized == "system" ||
+                normalized.contains("battery status") ->
                 showReply(localSystemStatus(), true)
-            else -> showReply(
-                "Offline mode can open the quick-action apps and read system status. Switch to ONLINE or HYBRID for WING commands.",
-                false
-            )
+            normalized == "time" || normalized.contains("what time") ->
+                showReply("It is ${SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())}.", true)
+            normalized == "date" || normalized.contains("what date") || normalized.contains("today's date") ->
+                showReply("Today is ${SimpleDateFormat("EEEE, d MMMM yyyy", Locale.getDefault()).format(Date())}.", true)
+            normalized == "help" || normalized.contains("what can you do") ->
+                showReply("Offline I can report device status, time and date, open installed quick-action apps, and queue commands for WING.", true)
+            else -> {
+                if (queueUnsupported) enqueueOfflineCommand(command)
+                val count = offlineQueueSize()
+                showReply("No USB or Wi-Fi link. Command queued for WING ($count pending).", false)
+            }
         }
+    }
+
+    private fun enqueueOfflineCommand(command: String) {
+        val queue = try {
+            JSONArray(preferences.getString(KEY_OFFLINE_QUEUE, "[]") ?: "[]")
+        } catch (_: Exception) {
+            JSONArray()
+        }
+        queue.put(command)
+        preferences.edit().putString(KEY_OFFLINE_QUEUE, queue.toString()).apply()
+    }
+
+    private fun offlineQueueSize(): Int = try {
+        JSONArray(preferences.getString(KEY_OFFLINE_QUEUE, "[]") ?: "[]").length()
+    } catch (_: Exception) {
+        0
     }
 
     private fun launchPackage(packageName: String, displayName: String) {
@@ -660,6 +755,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         private const val KEY_SERVER = "server"
         private const val KEY_TOKEN_CIPHER = "token_cipher"
         private const val KEY_TOKEN_IV = "token_iv"
+        private const val KEY_OFFLINE_QUEUE = "offline_command_queue"
         private const val KEY_ALIAS = "wing_phone_bearer_key"
     }
 }
