@@ -17,11 +17,11 @@ const state = {
   currentUtterance: null,
   audioLevel: 0,
   pendingChallengeId: null,
-  recognition: null,
-  recognitionActive: false,
-  recognitionFinal: "",
-  recognitionInterim: "",
-  finalizeTimer: null,
+  nativeVoiceMode: false,
+  nativeVoiceEnabled: false,
+  nativeVoicePollTimer: null,
+  nativeVoicePollActive: false,
+  nativeVoiceToggleQueue: Promise.resolve(),
   voicePaused: false,
   commandQueue: [],
 };
@@ -273,7 +273,11 @@ async function startPushToTalk() {
       }
       if (pttChunks.length > 0) {
         const blob = new Blob(pttChunks, { type: mimeType });
-        await sendAudioBlobToWhisper(blob, true);
+        try {
+          await sendAudioBlobToWhisper(blob, true);
+        } finally {
+          if (state.listening && !state.processing && !state.speaking) resumeVoiceCapture();
+        }
       }
     };
     pttRecorder.start(100);
@@ -326,8 +330,7 @@ function startUtteranceCycle() {
     !state.mediaStream ||
     state.voicePaused ||
     state.processing ||
-    state.speaking ||
-    state.recognition
+    state.speaking
   ) return;
   const chunks = [];
   state.hasSpoken = false;
@@ -356,103 +359,76 @@ function startUtteranceCycle() {
   recorder.start(100);
 }
 
-function scheduleRecognitionFinalization() {
-  clearTimeout(state.finalizeTimer);
-  state.finalizeTimer = setTimeout(finishRecognitionUtterance, 900);
+function setNativeVoiceEnabled(enabled) {
+  state.nativeVoiceEnabled = enabled;
+  state.nativeVoiceToggleQueue = state.nativeVoiceToggleQueue
+    .catch(() => {})
+    .then(async () => {
+      const desiredState = state.nativeVoiceEnabled;
+      const response = await fetch("/api/voice/toggle", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: desiredState }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || `Microphone service returned HTTP ${response.status}.`);
+      return data;
+    });
+  return state.nativeVoiceToggleQueue;
 }
 
-function finishRecognitionUtterance() {
-  state.finalizeTimer = null;
-  const text = `${state.recognitionFinal} ${state.recognitionInterim}`.trim();
-  state.recognitionFinal = "";
-  state.recognitionInterim = "";
-  if (!text) {
-    resumeVoiceCapture();
-    return;
-  }
-  pauseVoiceCapture();
-  if (!handleRecognizedText(text)) {
-    state.voicePaused = false;
-    setTimeout(startSpeechRecognition, 120);
-  }
-}
-
-function startSpeechRecognition() {
-  const recognition = state.recognition;
+async function pollNativeVoice() {
   if (
-    !recognition ||
-    state.recognitionActive ||
+    state.nativeVoicePollActive ||
     !state.listening ||
+    !state.nativeVoiceMode ||
+    !state.nativeVoiceEnabled ||
     state.voicePaused ||
     state.processing ||
     state.speaking
   ) return;
-  state.recognitionFinal = "";
-  state.recognitionInterim = "";
+  state.nativeVoicePollActive = true;
   try {
-    recognition.start();
+    const response = await fetch("/api/voice/listen", { cache: "no-store" });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || `Microphone service returned HTTP ${response.status}.`);
+    if (data.result?.success && data.result.text) {
+      handleRecognizedText(data.result.text);
+    } else if (data.result?.message) {
+      el("live-transcript").textContent = data.result.message;
+      appendMessage("ai", data.result.message);
+    } else if (data.error) {
+      throw new Error(data.error);
+    }
   } catch (error) {
-    if (error.name !== "InvalidStateError") {
-      el("live-transcript").textContent = `Speech recognition error: ${error.message}`;
-      appendMessage("ai", `Speech recognition error: ${error.message}`);
-    }
-  }
-}
-
-function createSpeechRecognition() {
-  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!Recognition) return false;
-
-  const recognition = new Recognition();
-  recognition.continuous = true;
-  recognition.interimResults = true;
-  recognition.maxAlternatives = 1;
-  const language = el("lang-select")?.value || "auto";
-  recognition.lang = language === "english" ? "en-GB" : "en-IN";
-  recognition.onstart = () => { state.recognitionActive = true; };
-  recognition.onresult = (event) => {
-    let interim = "";
-    for (let index = event.resultIndex; index < event.results.length; index++) {
-      const result = event.results[index];
-      const transcript = result[0]?.transcript || "";
-      if (result.isFinal) state.recognitionFinal += `${transcript} `;
-      else interim += `${transcript} `;
-    }
-    state.recognitionInterim = interim;
-    const text = `${state.recognitionFinal} ${state.recognitionInterim}`.trim();
-    if (text) {
-      state.audioLevel = Math.max(state.audioLevel, 0.6);
-      el("live-transcript").textContent = `HEARD: "${text}"`;
-      scheduleRecognitionFinalization();
-    }
-  };
-  recognition.onerror = (event) => {
-    if (event.error === "no-speech" || event.error === "aborted") return;
-    const message = `Speech recognition error: ${event.error}`;
+    const message = `Microphone service error: ${error.message}`;
     el("live-transcript").textContent = message;
     appendMessage("ai", message);
-    if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-      state.listening = false;
-      deactivateAutoVoice();
-      el("mic-toggle").textContent = "AUTO MIC: OFF";
-      el("mic-status").innerHTML = 'MIC: <strong class="muted">STANDBY</strong>';
-    }
-  };
-  recognition.onend = () => {
-    state.recognitionActive = false;
-    if (state.recognitionFinal || state.recognitionInterim) {
-      scheduleRecognitionFinalization();
-    } else if (state.listening && !state.voicePaused && !state.processing && !state.speaking) {
-      setTimeout(startSpeechRecognition, 150);
-    }
-  };
-  state.recognition = recognition;
-  startSpeechRecognition();
-  return true;
+    clearInterval(state.nativeVoicePollTimer);
+    state.nativeVoicePollTimer = null;
+    state.listening = false;
+    deactivateAutoVoice();
+    el("mic-toggle").textContent = "AUTO MIC: OFF";
+    el("mic-status").innerHTML = 'MIC: <strong class="muted">STANDBY</strong>';
+  } finally {
+    state.nativeVoicePollActive = false;
+  }
 }
 
 async function activateAutoVoice() {
   state.voicePaused = false;
+  state.nativeVoiceMode = true;
+  try {
+    await setNativeVoiceEnabled(true);
+    clearInterval(state.nativeVoicePollTimer);
+    state.nativeVoicePollTimer = setInterval(pollNativeVoice, 250);
+    return;
+  } catch (error) {
+    state.nativeVoiceMode = false;
+    state.nativeVoiceEnabled = false;
+    el("live-transcript").textContent = `Native microphone unavailable (${error.message}); using browser audio capture.`;
+  }
+
   state.mediaStream = await navigator.mediaDevices.getUserMedia({
     audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: true, channelCount: 1 },
   });
@@ -461,8 +437,6 @@ async function activateAutoVoice() {
   state.analyser = state.audioCtx.createAnalyser();
   state.analyser.fftSize = 256;
   src.connect(state.analyser);
-
-  if (createSpeechRecognition()) return;
 
   const timeData = new Uint8Array(state.analyser.fftSize);
   state.vadTimer = setInterval(() => {
@@ -497,15 +471,19 @@ async function activateAutoVoice() {
 
 function deactivateAutoVoice() {
   state.voicePaused = true;
+  clearInterval(state.nativeVoicePollTimer);
+  state.nativeVoicePollTimer = null;
+  if (state.nativeVoiceMode && state.nativeVoiceEnabled) {
+    setNativeVoiceEnabled(false).catch((error) => {
+      const message = `Could not stop the native microphone: ${error.message}`;
+      el("live-transcript").textContent = message;
+      appendMessage("ai", message);
+    });
+  }
+  state.nativeVoiceMode = false;
+  state.nativeVoiceEnabled = false;
   clearInterval(state.vadTimer);
   state.vadTimer = null;
-  clearTimeout(state.finalizeTimer);
-  state.finalizeTimer = null;
-  if (state.recognition && state.recognitionActive) state.recognition.stop();
-  state.recognition = null;
-  state.recognitionActive = false;
-  state.recognitionFinal = "";
-  state.recognitionInterim = "";
   if (state.recorder && state.recorder.state === "recording") {
     state.hasSpoken = false;
     state.recorder.stop();
@@ -516,11 +494,13 @@ function deactivateAutoVoice() {
 
 function pauseVoiceCapture() {
   state.voicePaused = true;
-  clearTimeout(state.finalizeTimer);
-  state.finalizeTimer = null;
-  state.recognitionFinal = "";
-  state.recognitionInterim = "";
-  if (state.recognition && state.recognitionActive) state.recognition.stop();
+  if (state.nativeVoiceMode && state.nativeVoiceEnabled) {
+    setNativeVoiceEnabled(false).catch((error) => {
+      const message = `Could not pause the native microphone: ${error.message}`;
+      el("live-transcript").textContent = message;
+      appendMessage("ai", message);
+    });
+  }
   if (state.recorder && state.recorder.state === "recording") {
     state.hasSpoken = false;
     state.recorder.stop();
@@ -530,15 +510,20 @@ function pauseVoiceCapture() {
 function resumeVoiceCapture() {
   if (!state.listening || state.processing || state.speaking) return;
   state.voicePaused = false;
-  if (state.recognition) {
-    setTimeout(startSpeechRecognition, 120);
+  if (state.nativeVoiceMode) {
+    if (!state.nativeVoiceEnabled) {
+      setNativeVoiceEnabled(true).catch((error) => {
+        const message = `Could not resume the native microphone: ${error.message}`;
+        el("live-transcript").textContent = message;
+        appendMessage("ai", message);
+      });
+    }
   } else {
     startUtteranceCycle();
   }
 }
 
 el("mic-toggle").addEventListener("click", async () => {
-  if (state.listening) deactivateAutoVoice();
   await setAutoVoiceEnabled(!state.listening);
 });
 
@@ -557,7 +542,9 @@ async function setAutoVoiceEnabled(enabled) {
     await activateAutoVoice();
     btn.textContent = "AUTO MIC: ON";
     status.innerHTML = 'MIC: <strong class="cyan">AUTO</strong>';
-    el("live-transcript").textContent = "Auto mic active (or hold Spacebar for 100% precision)...";
+    el("live-transcript").textContent = state.nativeVoiceMode
+      ? "Native auto mic active (or hold Spacebar for push-to-talk)..."
+      : "Auto mic active with browser audio capture (or hold Spacebar for push-to-talk)...";
   } catch (err) {
     state.listening = false;
     deactivateAutoVoice();

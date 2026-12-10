@@ -1,5 +1,10 @@
+import asyncio
 import base64
+import io
 import re
+import tempfile
+import threading
+import wave
 import edge_tts
 from openai import AsyncOpenAI
 from config import settings
@@ -12,6 +17,9 @@ class VoiceEngine:
     KANNADA_VOICE = "kn-IN-GaganNeural"     # Kannada Male (Accurate Kanglish)
     STT_MODEL = "whisper-large-v3"
     NORMALIZER_MODEL = "openai/gpt-oss-20b"
+    _local_model = None
+    _local_model_lock = threading.Lock()
+    _local_inference_lock = threading.Lock()
 
     def _strip_non_latin(self, text: str) -> str:
         return re.sub(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\u0900-\u097F\u0C80-\u0CFF]+", "", text).strip()
@@ -57,11 +65,25 @@ class VoiceEngine:
     async def transcribe(self, audio_bytes: bytes, filename: str = "speech.webm", mime_type: str = "audio/webm", language_hint: str = "auto") -> ActionResult:
         if not audio_bytes or len(audio_bytes) < 500:
             return ActionResult(success=False, message="Audio clip too short.")
-        if not settings.groq_api_key or settings.groq_api_key == "REPLACE_ME":
-            return ActionResult(success=False, message="Groq API key missing.")
 
         clean_mime = (mime_type or "audio/webm").split(";")[0].strip() or "audio/webm"
         clean_name = "speech.webm" if "webm" in clean_mime else "speech.wav"
+
+        local_error = None
+        try:
+            local_text = await asyncio.to_thread(self._transcribe_local, audio_bytes, clean_name)
+            if local_text:
+                return ActionResult(
+                    success=True,
+                    message="Transcribed locally.",
+                    data={"text": self._strip_non_latin(local_text)},
+                )
+        except Exception as error:
+            local_error = error
+
+        if not settings.groq_api_key or settings.groq_api_key == "REPLACE_ME":
+            detail = f"Local Whisper unavailable ({type(local_error).__name__})." if local_error else "No clear speech detected locally."
+            return ActionResult(success=False, message=f"{detail} Groq API key missing.")
 
         try:
             client = AsyncOpenAI(api_key=settings.groq_api_key, base_url=settings.groq_base_url, timeout=18.0)
@@ -83,6 +105,56 @@ class VoiceEngine:
         except Exception as exc:
             err_short = str(exc).splitlines()[0][:120]
             return ActionResult(success=False, message=f"STT error: {err_short}", error=str(exc))
+
+    async def transcribe_samples(self, samples, sample_rate: int = 16_000) -> ActionResult:
+        import numpy as np
+
+        audio = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if not audio.size:
+            return ActionResult(success=False, message="Audio clip too short.")
+        pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(sample_rate)
+            wav_file.writeframes(pcm)
+        return await self.transcribe(buffer.getvalue(), "speech.wav", "audio/wav", "english")
+
+    @classmethod
+    def _get_local_model(cls):
+        with cls._local_model_lock:
+            if cls._local_model is None:
+                from faster_whisper import WhisperModel
+
+                cls._local_model = WhisperModel("tiny.en", device="cpu", compute_type="int8")
+            return cls._local_model
+
+    @classmethod
+    def _transcribe_local(cls, audio_bytes: bytes, filename: str) -> str:
+        suffix = ".webm" if filename.endswith(".webm") else ".wav"
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as audio_file:
+                audio_file.write(audio_bytes)
+                temporary_path = audio_file.name
+            with cls._local_inference_lock:
+                model = cls._get_local_model()
+                segments, _ = model.transcribe(
+                    temporary_path,
+                    language="en",
+                    beam_size=1,
+                    condition_on_previous_text=False,
+                )
+                return " ".join(segment.text.strip() for segment in segments).strip()
+        finally:
+            if temporary_path:
+                try:
+                    import os
+
+                    os.unlink(temporary_path)
+                except FileNotFoundError:
+                    pass
 
     async def synthesize(self, text: str, language: str = "english") -> ActionResult:
         clean_text = self._prepare_tts_text(text)

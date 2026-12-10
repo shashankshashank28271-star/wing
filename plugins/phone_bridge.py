@@ -32,6 +32,8 @@ def _write_phone_queue(queue: list[dict]) -> None:
 
 
 def _queue_phone_action(action_type: str, target: str, extra: str = "") -> dict:
+    if action_type == "open_app":
+        target = _canonical_phone_app(target)
     cmd = {
         "action_id": uuid.uuid4().hex,
         "action": action_type,
@@ -43,6 +45,20 @@ def _queue_phone_action(action_type: str, target: str, extra: str = "") -> dict:
         queue.append(cmd)
         _write_phone_queue(queue[-20:])
     return cmd
+
+
+def _canonical_phone_app(target: str) -> str:
+    normalized = re.sub(r"\s+", " ", target.strip().casefold())
+    aliases = {
+        "ff": "Free Fire",
+        "free fire": "Free Fire",
+        "freefire": "Free Fire",
+        "ff max": "Free Fire MAX",
+        "free fire max": "Free Fire MAX",
+        "freefire max": "Free Fire MAX",
+        "freefiremax": "Free Fire MAX",
+    }
+    return aliases.get(normalized, target.strip())
 
 
 def get_pending_phone_action(queue_file: Path | None = None) -> dict | None:

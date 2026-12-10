@@ -36,16 +36,24 @@ import android.widget.TextView
 import org.json.JSONObject
 import org.json.JSONArray
 import java.net.HttpURLConnection
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
+import javax.crypto.Mac
 import javax.crypto.SecretKey
+import javax.crypto.spec.SecretKeySpec
 import javax.crypto.spec.GCMParameterSpec
 
 class MainActivity : Activity(), TextToSpeech.OnInitListener {
@@ -73,11 +81,37 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private var ttsReady = false
     private var pendingSpeech = false
     private var activeRing: Ringtone? = null
+    private val inFlightPhoneActions = ConcurrentHashMap.newKeySet<String>()
+    private val phoneQueuePollActive = AtomicBoolean(false)
 
     private val queuePoll = object : Runnable {
         override fun run() {
             pollPhoneQueue()
             handler.postDelayed(this, QUEUE_POLL_MS)
+        }
+    }
+
+    private fun localPhoneAppTarget(command: String): String? {
+        val target = Regex("^(?:open|launch|start)\\s+(.+)$")
+            .matchEntire(command.trim())
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.trim()
+        return target?.takeIf { resolvePhoneApp(it) != null }
+    }
+
+    private fun resolvePhoneApp(target: String): Pair<String, String>? {
+        val normalized = target.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+        return when (normalized) {
+            "whatsapp" -> "com.whatsapp" to "WhatsApp"
+            "brave" -> "com.brave.browser" to "Brave"
+            "youtube" -> "com.google.android.youtube" to "YouTube"
+            "spotify" -> "com.spotify.music" to "Spotify"
+            "maps", "google maps" -> "com.google.android.apps.maps" to "Maps"
+            "ff", "free fire", "freefire" -> "com.dts.freefireth" to "Free Fire"
+            "ff max", "free fire max", "freefire max", "freefiremax" ->
+                "com.dts.freefiremax" to "Free Fire MAX"
+            else -> null
         }
     }
 
@@ -427,7 +461,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     private fun pollPhoneQueue() {
         val token = decryptToken()
-        if (token.isBlank()) return
+        if (token.isBlank() || !phoneQueuePollActive.compareAndSet(false, true)) return
         worker.execute {
             var connection: HttpURLConnection? = null
             try {
@@ -445,7 +479,10 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 val response = JSONObject(payload)
                 val action = response.optJSONObject("action")
                 if (response.optBoolean("has_action") && action != null) {
-                    runOnUiThread { executePhoneAction(action, acknowledge = true) }
+                    val actionId = action.optString("action_id")
+                    if (actionId.isNotBlank() && inFlightPhoneActions.add(actionId)) {
+                        runOnUiThread { executePhoneAction(action, acknowledge = true) }
+                    }
                 } else {
                     runOnUiThread {
                         updateStatus(if (server == USB_SERVER) "USB" else "WI-FI", true)
@@ -455,6 +492,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 runOnUiThread { updateStatus("OFFLINE", false) }
             } finally {
                 connection?.disconnect()
+                phoneQueuePollActive.set(false)
             }
         }
     }
@@ -468,14 +506,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         try {
             when (name) {
                 "open_app" -> {
-                    val app = when (target.lowercase(Locale.ROOT)) {
-                        "whatsapp" -> "com.whatsapp" to "WhatsApp"
-                        "brave" -> "com.brave.browser" to "Brave"
-                        "youtube" -> "com.google.android.youtube" to "YouTube"
-                        "spotify" -> "com.spotify.music" to "Spotify"
-                        "maps", "google maps" -> "com.google.android.apps.maps" to "Maps"
-                        else -> null
-                    }
+                    val app = resolvePhoneApp(target)
                     if (app == null) {
                         success = false
                         message = "That app is not in the phone's allowed app list."
@@ -567,6 +598,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 if (connection.responseCode !in 200..299) {
                     throw IllegalStateException("Phone result endpoint returned HTTP ${connection.responseCode}")
                 }
+                inFlightPhoneActions.remove(actionId)
             } catch (error: Exception) {
                 runOnUiThread {
                     addMessage("LINK", error.message ?: "Could not acknowledge the phone command.", muted)
@@ -663,21 +695,69 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     private fun findReachableServer(): String? {
         for (server in serverCandidates()) {
-            var connection: HttpURLConnection? = null
-            try {
-                connection = (URL("$server/health").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 1_500
-                    readTimeout = 1_500
-                }
-                if (connection.responseCode in 200..299) return server
-            } catch (_: Exception) {
-                // Try the next configured transport before using the offline queue.
-            } finally {
-                connection?.disconnect()
-            }
+            if (isServerReachable(server)) return server
         }
-        return null
+        val discovered = discoverServer(decryptToken()) ?: return null
+        return discovered.takeIf(::isServerReachable)
+    }
+
+    private fun isServerReachable(server: String): Boolean {
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (URL("$server/health").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 1_500
+                readTimeout = 1_500
+            }
+            connection.responseCode in 200..299
+        } catch (_: Exception) {
+            false
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    private fun discoverServer(token: String): String? {
+        if (token.isBlank()) return null
+        return try {
+            DatagramSocket().use { socket ->
+                socket.broadcast = true
+                socket.soTimeout = 450
+                val request = PHONE_DISCOVERY_REQUEST.toByteArray(StandardCharsets.US_ASCII)
+                socket.send(
+                    DatagramPacket(
+                        request,
+                        request.size,
+                        InetAddress.getByName("255.255.255.255"),
+                        PHONE_DISCOVERY_PORT,
+                    )
+                )
+                val responseBytes = ByteArray(256)
+                val response = DatagramPacket(responseBytes, responseBytes.size)
+                socket.receive(response)
+                val fields = String(response.data, response.offset, response.length, StandardCharsets.US_ASCII)
+                    .split('|', limit = 2)
+                if (fields.size != 2) return null
+                val server = fields[0]
+                val uri = Uri.parse(server)
+                val host = uri.host ?: return null
+                val address = InetAddress.getByName(host)
+                if (uri.scheme != "http" || uri.port != 8000 || !address.isSiteLocalAddress) return null
+
+                val mac = Mac.getInstance("HmacSHA256")
+                mac.init(SecretKeySpec(token.toByteArray(StandardCharsets.UTF_8), "HmacSHA256"))
+                val expected = mac.doFinal(server.toByteArray(StandardCharsets.UTF_8))
+                    .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+                if (MessageDigest.isEqual(
+                        expected.toByteArray(StandardCharsets.US_ASCII),
+                        fields[1].toByteArray(StandardCharsets.US_ASCII),
+                    )
+                ) server else null
+            }
+
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun postCommand(server: String, token: String, command: String): JSONObject {
@@ -743,6 +823,10 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private fun handleLocally(command: String, queueUnsupported: Boolean = true) {
         val normalized = command.lowercase(Locale.ROOT)
         when {
+            localPhoneAppTarget(normalized) != null -> {
+                val app = resolvePhoneApp(localPhoneAppTarget(normalized).orEmpty())
+                if (app != null) launchPackage(app.first, app.second)
+            }
             normalized.contains("open camera") -> {
                 executePhoneAction(JSONObject().put("action", "open_camera"), acknowledge = false)
             }
@@ -1002,8 +1086,10 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         private const val KEY_TOKEN_IV = "token_iv"
         private const val KEY_OFFLINE_QUEUE = "offline_command_queue"
         private const val KEY_ALIAS = "wing_phone_bearer_key"
-        private const val QUEUE_POLL_MS = 2_500L
         private const val PHONE_RING_DURATION_MS = 12_000L
+        private const val PHONE_DISCOVERY_PORT = 38454
+        private const val PHONE_DISCOVERY_REQUEST = "WING_DISCOVER_V1"
         private const val USB_SERVER = "http://127.0.0.1:8000"
+        private const val QUEUE_POLL_MS = 1_500L
     }
 }

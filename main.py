@@ -1,5 +1,7 @@
 import asyncio
 import hashlib
+import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -12,7 +14,7 @@ import time
 from urllib.error import URLError
 from urllib.request import urlopen
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -25,6 +27,7 @@ from modules.ai_engine import AIEngine
 from modules.computer_automation import ComputerAutomation
 from modules.file_intelligence import FileIntelligence
 from modules.memory_manager import MemoryManager
+from modules.native_voice_listener import NativeVoiceListener
 from modules.productivity import ProductivityManager
 from modules.system_monitor import SystemMonitor
 from modules.voice_engine import VoiceEngine
@@ -42,9 +45,12 @@ file_intel = FileIntelligence()
 prod_mgr = ProductivityManager(memory_mgr)
 comp_auto = ComputerAutomation(security_mgr)
 voice_eng = VoiceEngine()
+voice_listener = NativeVoiceListener(voice_eng)
 ai_eng = AIEngine(memory_mgr, sys_monitor, web_intel, file_intel, prod_mgr, comp_auto)
 logger = logging.getLogger(__name__)
 _SERVER_INSTANCE_ID = secrets.token_hex(8)
+_PHONE_DISCOVERY_PORT = 38454
+_PHONE_DISCOVERY_REQUEST = b"WING_DISCOVER_V1"
 
 
 async def telemetry_loop() -> None:
@@ -70,6 +76,64 @@ def _local_wifi_ipv4() -> str:
     finally:
         probe.close()
     return "127.0.0.1"
+
+
+def _local_ipv4_for_peer(peer_address: str) -> str:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect((peer_address, _PHONE_DISCOVERY_PORT))
+        address = probe.getsockname()[0]
+        if address and not address.startswith("127."):
+            return address
+    except OSError:
+        pass
+    finally:
+        probe.close()
+    return _local_wifi_ipv4()
+
+
+def _phone_discovery_loop(stop_event: threading.Event) -> None:
+    token = settings.phone_bridge_token.strip()
+    if len(token) < 32:
+        logger.warning("Phone discovery disabled because the bridge token is not configured.")
+        return
+
+    discovery_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        discovery_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        discovery_socket.bind(("0.0.0.0", _PHONE_DISCOVERY_PORT))
+        discovery_socket.settimeout(0.75)
+        while not stop_event.is_set():
+            try:
+                payload, peer = discovery_socket.recvfrom(128)
+            except socket.timeout:
+                continue
+            except OSError:
+                if not stop_event.is_set():
+                    logger.exception("Phone discovery socket failed.")
+                return
+            if payload != _PHONE_DISCOVERY_REQUEST:
+                continue
+            address = _local_ipv4_for_peer(peer[0])
+            if address.startswith("127."):
+                continue
+            server_url = f"http://{address}:{settings.port}"
+            signature = hmac.new(token.encode("utf-8"), server_url.encode("utf-8"), hashlib.sha256).hexdigest()
+            discovery_socket.sendto(f"{server_url}|{signature}".encode("ascii"), peer)
+    except OSError:
+        logger.exception("Could not start phone discovery on UDP port %s.", _PHONE_DISCOVERY_PORT)
+    finally:
+        discovery_socket.close()
+
+
+def _require_loopback_request(request: Request) -> None:
+    host = request.client.host if request.client else ""
+    try:
+        is_local = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        is_local = False
+    if not is_local:
+        raise HTTPException(status_code=403, detail="Native microphone controls are limited to this computer.")
 
 
 def _existing_wing_server() -> bool:
@@ -220,11 +284,21 @@ async def lifespan(app: FastAPI):
         print("[Phone Bridge] Configure PHONE_BRIDGE_TOKEN (32+ characters) to enable Android commands.")
     task = asyncio.create_task(telemetry_loop())
     adb_task = asyncio.create_task(_adb_reverse_loop())
+    discovery_stop = threading.Event()
+    discovery_thread = threading.Thread(
+        target=_phone_discovery_loop,
+        args=(discovery_stop,),
+        name="wing-phone-discovery",
+        daemon=True,
+    )
+    discovery_thread.start()
     try:
         yield
     finally:
         task.cancel()
         adb_task.cancel()
+        discovery_stop.set()
+        discovery_thread.join(timeout=2)
 
 
 app = FastAPI(title="WING Core", lifespan=lifespan)
@@ -260,6 +334,10 @@ class PhoneResultRequest(BaseModel):
     action_id: str
     success: bool
     result: str = ""
+
+
+class VoiceToggleRequest(BaseModel):
+    enabled: bool
 
 
 def _activity_log_payload() -> dict:
@@ -385,12 +463,24 @@ async def chat_endpoint(req: ChatRequest):
 
 @app.post("/api/stt")
 async def stt_endpoint(audio: UploadFile = File(...), language: str = Form("auto")):
-    wifi_up = await ai_eng.is_wifi_online()
-    if not wifi_up:
-        return {"success": False, "offline": True, "message": "Offline mode: Ollama active."}
     raw = await audio.read()
     res = await voice_eng.transcribe(raw, audio.filename or "speech.webm", audio.content_type or "audio/webm", language)
     return res.model_dump()
+
+
+@app.post("/api/voice/toggle")
+async def toggle_native_voice(req: VoiceToggleRequest, request: Request):
+    _require_loopback_request(request)
+    try:
+        return await asyncio.to_thread(voice_listener.set_enabled, req.enabled)
+    except RuntimeError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@app.get("/api/voice/listen")
+async def get_native_voice_result(request: Request):
+    _require_loopback_request(request)
+    return voice_listener.pop_result()
 
 
 @app.post("/api/tts")
@@ -503,6 +593,12 @@ async def websocket_hub(ws: WebSocket):
 
 
 if __name__ == "__main__":
+    webview_args = os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "").strip()
+    speech_feature_flag = "--disable-features=msSpeechRecognitionServiceUseCetoService"
+    if speech_feature_flag not in webview_args:
+        os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = " ".join(
+            part for part in (webview_args, speech_feature_flag) if part
+        )
     import webview
     import uvicorn
 

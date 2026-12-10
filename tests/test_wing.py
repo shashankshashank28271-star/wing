@@ -1277,6 +1277,68 @@ def test_phone_bridge_action_queue_roundtrip(monkeypatch, tmp_path):
     assert phone_bridge.pop_phone_action() is None
 
 
+@pytest.mark.parametrize(
+    ("alias", "expected"),
+    [
+        ("ff", "Free Fire"),
+        ("free fire", "Free Fire"),
+        ("freefire", "Free Fire"),
+        ("ff max", "Free Fire MAX"),
+    ],
+)
+def test_phone_bridge_canonicalizes_free_fire_aliases(monkeypatch, tmp_path, alias, expected):
+    from plugins import phone_bridge
+
+    monkeypatch.setattr(phone_bridge, "PHONE_QUEUE_FILE", tmp_path / "phone_actions.json")
+    action = phone_bridge._queue_phone_action("open_app", alias)
+
+    assert action["target"] == expected
+
+
+@pytest.mark.asyncio
+async def test_voice_engine_uses_local_transcription_without_groq(monkeypatch):
+    from config import settings
+    from modules.voice_engine import VoiceEngine
+
+    monkeypatch.setattr(settings, "groq_api_key", "")
+    monkeypatch.setattr(
+        VoiceEngine,
+        "_transcribe_local",
+        lambda _cls, _audio, _filename: "Open Calculator",
+    )
+    result = await VoiceEngine().transcribe(b"x" * 500)
+
+    assert result.success is True
+    assert result.data["text"] == "Open Calculator"
+
+
+def test_native_voice_endpoints_are_loopback_only_and_expose_results(monkeypatch):
+    from fastapi.testclient import TestClient
+    import main
+
+    class FakeVoiceListener:
+        def set_enabled(self, enabled):
+            return {"enabled": enabled, "error": None}
+
+        def pop_result(self):
+            return {
+                "enabled": True,
+                "result": {"success": True, "text": "Open Calculator"},
+                "error": None,
+            }
+
+    monkeypatch.setattr(main, "voice_listener", FakeVoiceListener())
+    with TestClient(main.app, client=("127.0.0.1", 50000)) as client:
+        enabled = client.post("/api/voice/toggle", json={"enabled": True})
+        result = client.get("/api/voice/listen")
+    with TestClient(main.app, client=("192.168.1.25", 50000)) as remote_client:
+        remote = remote_client.post("/api/voice/toggle", json={"enabled": True})
+
+    assert enabled.json() == {"enabled": True, "error": None}
+    assert result.json()["result"]["text"] == "Open Calculator"
+    assert remote.status_code == 403
+
+
 def test_phone_pending_action_requires_auth_and_records_result(monkeypatch, tmp_path):
     from fastapi.testclient import TestClient
     import main
